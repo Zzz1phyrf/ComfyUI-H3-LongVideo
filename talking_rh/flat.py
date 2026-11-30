@@ -121,17 +121,23 @@ def freeze(source, reference_source=None):
         raise ValueError('首尾锚定模板须直接使用同一LoadImage原图。')
     guide_ids = [key for key,n in source.items() if n['class_type']=='MiniMaxH3AddGuide']
     guides = [source[key]['inputs'] for key in guide_ids]
-    if len(guides) != 1 or 'image' in guides[0] or guides[0].get('frame_idx') != 0:
+    if len(guides) != 1 or guides[0].get('image') is not None or guides[0].get('frame_idx') != 0:
         raise ValueError('首尾锚定只接受一条frame0音频guide。')
     guide = guides[0]
-    if source[sampler]['inputs']['positive'] != [guide_ids[0],0]:
+    if source[sampler]['inputs'].get('positive') != [guide_ids[0],0]:
         raise ValueError('采样器正面条件须连接音频guide输出。')
     if guide.get('positive') != [ref, 0] or guide.get('latent') != [ref, 1]:
         raise ValueError('音频guide须直接连接首尾帧条件。')
-    merged = source[str(source[sampler]['inputs']['latent_image'][0])]['inputs']
-    masked = source[str(merged['audio_latent'][0])]['inputs']
-    encoded = source[str(masked['samples'][0])]['inputs']
-    if guide.get('audio') != encoded.get('audio') or guide.get('audio_vae') != encoded.get('audio_vae'):
+    def upstream(inputs, field, kind):
+        edge = inputs.get(field)
+        if not sampling.link(edge, source) or edge[1] != 0 or source[str(edge[0])]['class_type'] != kind:
+            raise ValueError(f'首尾锚定的 {field} 须连接 {kind}。')
+        return source[str(edge[0])]['inputs']
+    merged = upstream(source[sampler]['inputs'], 'latent_image', 'LTXVConcatAVLatent')
+    masked = upstream(merged, 'audio_latent', 'SetLatentNoiseMask')
+    encoded = upstream(masked, 'samples', 'LTXVAudioVAEEncode')
+    if (not sampling.link(encoded.get('audio'),source) or not sampling.link(encoded.get('audio_vae'),source)
+            or guide.get('audio') != encoded['audio'] or guide.get('audio_vae') != encoded['audio_vae']):
         raise ValueError('参考人声与零罩原声必须使用同一输入及音频VAE。')
     negative = source[sampler]['inputs'].get('negative')
     if not sampling.link(negative, source) or source[str(negative[0])]['class_type'] != 'ConditioningZeroOut':
@@ -181,7 +187,7 @@ def verify_canvas(saved):
     if guide.get('audio')!=audio:raise ValueError('首尾锚定参考人声须使用本段原声。')
     def inputs(value,kind,slot=0):
         node=source.get(str(value[0]),{}) if sampling.link(value,source) else {}
-        if node.get('class_type')!=kind or value[1]!=slot:raise ValueError('本地首尾锚定接线无效：'+kind)
+        if not canvas.matches_class(node,kind) or value[1]!=slot:raise ValueError('本地首尾锚定接线无效：'+kind)
         return node['inputs']
     combined=inputs(source[sampler]['inputs']['latent_image'],'LTXVConcatAVLatent')
     split=inputs(combined.get('video_latent'),'LTXVSeparateAVLatent')
@@ -255,7 +261,9 @@ def assemble(root, plan):
             '-c:a','aac','-b:a','192k','-movflags','+faststart',str(temporary)])
         if int(controller.probe_video(temporary)['nb_read_frames'])!=total:raise ValueError('首尾锚定成片帧数不符。')
         temporary.replace(target)
-        saved=read_plan(root,plan['id']);saved['final_sha256']=digest(target);write_plan(root,saved)
+        from .runner import change
+        checksum = digest(target)
+        change(root,plan['id'],lambda saved:saved.update(final_sha256=checksum))
         return str(target)
     finally:
         temporary.unlink(missing_ok=True)

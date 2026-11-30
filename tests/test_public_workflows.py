@@ -26,6 +26,9 @@ class PublicWorkflowTests(unittest.TestCase):
                     kind = node['type']
                     values = node.get('widgets_values', [])
                     named = node.get('widgets_values_named', {})
+                    if kind in ('H3LVUnified','H3LVTalkingAvatar'):
+                        self.assertNotIn('RH API 设置',named)
+                        self.assertIsNotNone(values[-1])
                     for key in ('h3lv_project', 'h3lv_last_project', 'h3lv_preview'):
                         self.assertFalse(node.get('properties', {}).get(key))
                     fields = {'H3LVUnified': [(7, 'project_id'), (10, 'rh_workflow_id')],

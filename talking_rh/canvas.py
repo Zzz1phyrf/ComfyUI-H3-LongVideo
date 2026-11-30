@@ -34,6 +34,11 @@ RETURN_NAMES = ('project_id','final_video','segment_count',
                 *('video_generation_mask' if name=='person_mask' else name for name,_ in FIELDS))
 
 
+def matches_class(node, expected):
+    actual = node.get('class_type')
+    return actual == expected or (expected == 'VAEDecode' and actual == 'VAEDecodeTiled')
+
+
 def blocked(plan):
     from comfy_execution.graph import ExecutionBlocker
     return (plan['id'],plan.get('final_video',''),len(plan['segments']),
@@ -68,7 +73,7 @@ def capture(prompt, loader, independent=False, prepared_audio=False):
         if create.get('class_type')!='CreateVideo':raise ValueError('展开示例的视频保存须连接CreateVideo。')
         pixels=create['inputs'].get('images')
         decoder=prompt.get(str(pixels[0]),{}) if isinstance(pixels,list) else {}
-        if decoder.get('class_type')=='VAEDecode':video.append(key)
+        if decoder.get('class_type') in ('VAEDecode','VAEDecodeTiled'):video.append(key)
         elif decoder.get('class_type')=='ImageFromBatch':previews.append(key)
     if independent:
         if len(video)!=1 or latents or previews:
@@ -190,7 +195,7 @@ def verify_independent(saved,condition):
     prompt=saved['prompt'];loader=saved['loader_id'];sampler=prompt[saved['sampler_id']]
     def connected(value,kind,output=0):
         node=prompt.get(str(value[0]),{}) if isinstance(value,list) and len(value)==2 else {}
-        if node.get('class_type')!=kind or value[1]!=output:
+        if not matches_class(node,kind) or value[1]!=output:
             raise ValueError('独立窗口接线无效：'+kind)
         return node['inputs']
     if sampler['class_type']!='SamplerCustom':raise ValueError('独立窗口使用标准K单采样。')
@@ -244,7 +249,7 @@ def verify_clock_paths(saved,condition,audio_vae):
     sampler=prompt[saved['sampler_id']]
     def connected(value,kind,output=0):
         node=prompt.get(str(value[0]),{}) if isinstance(value,list) and len(value)==2 else {}
-        if node.get('class_type')!=kind or value[1]!=output:
+        if not matches_class(node,kind) or value[1]!=output:
             raise ValueError('Ref2VA时钟链路连接无效：'+kind)
         return node['inputs']
     for field,slot in [('width','width'),('height','height'),('length','generation_frames')]:
@@ -382,7 +387,8 @@ class SegmentState:
 def assemble_project(root,pid):
     from .runner import claim
     directory=project_path(root,pid)
-    handle=claim(directory)
+    with project.operation_lock(pid):
+        handle=claim(directory)
     try:
         return assemble_ready_project(root,pid)
     finally:handle.close()
@@ -409,9 +415,12 @@ def assemble_ready_project(root,pid,*,assemble=None):
         merge=assemble or (overlap.assemble if overlap.enabled(plan) else legacy_assemble)
         final=merge(root,pid)
         plan=read_plan(root,pid)
-    plan.update(final_video=final,final_sha256=project.digest(final),final_stale=False,run_status='completed')
-    project.finish_regeneration(plan)
-    write_plan(root,plan)
+    from .runner import change
+    checksum = project.digest(final)
+    def finish(latest):
+        latest.update(final_video=final,final_sha256=checksum,final_stale=False,run_status='completed')
+        project.finish_regeneration(latest)
+    change(root,pid,finish)
     return final
 
 

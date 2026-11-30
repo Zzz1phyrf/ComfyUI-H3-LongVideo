@@ -17,7 +17,7 @@ class ReleasePackageTests(unittest.TestCase):
             with zipfile.ZipFile(package) as archive:
                 names = {name.removeprefix('ComfyUI-H3-LongVideo/') for name in archive.namelist()}
                 self.assertIsNone(archive.testzip())
-                self.assertTrue({'__init__.py','audio_preparation.py','diagnostics.py',
+                self.assertTrue({'__init__.py','audio_preparation.py','diagnostics.py','segment_seeds.py',
                                  'defaults/talking_rh_graph.json','talking_rh/flat.py','web/talking_rh.js'} <= names)
                 self.assertEqual({name for name in names if name.startswith('examples/')}, {
                     'examples/MiniMaxH3MV数字人工作流 By 像素幻想Lab.json',

@@ -61,11 +61,26 @@ class RHErrorDetailsTests(unittest.TestCase):
         response.json.return_value = {'code':429, 'msg':'TASK_QUEUE_MAXED'}
         response.raise_for_status.side_effect = requests.HTTPError(response=response)
         with patch.object(remote.requests, 'post', return_value=response) as post:
-            with self.assertRaises(remote.TransientRemoteError) as caught:
+            with self.assertRaises(remote.Rejected) as caught:
                 self.client.create({})
         post.assert_called_once()
         self.assertIn('HTTP 429', str(caught.exception))
         self.assertIn('TASK_QUEUE_MAXED', str(caught.exception))
+
+    def test_create_distinguishes_preconnection_failures_from_unknown_receipts(self):
+        failures=[(requests.ConnectTimeout(),remote.Rejected),
+                  (requests.ConnectionError(ConnectionRefusedError()),remote.Rejected),
+                  (requests.ReadTimeout(),remote.TransientRemoteError),
+                  (requests.ConnectionError('connection closed while reading'),remote.TransientRemoteError)]
+        for exc,kind in failures:
+            with self.subTest(error=exc),patch.object(remote.requests,'post',side_effect=exc) as call:
+                with self.assertRaises(kind):self.client.create({})
+                call.assert_called_once()
+
+    def test_missing_create_receipt_stays_unknown(self):
+        with patch.object(self.client,'_post',return_value={'data':{}}):
+            with self.assertRaisesRegex(remote.RemoteError,'创建结果未知') as caught:self.client.create({})
+        self.assertNotIsInstance(caught.exception,remote.Rejected)
 
     def test_node_errors_are_bounded_and_inputs_omitted(self):
         reply = {'code':433, 'msg':'PROMPT_ERROR', 'data':{'promptTips':json.dumps({

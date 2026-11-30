@@ -1,5 +1,7 @@
 """Exercise project controls through registered handlers without compute or Explorer."""
+import asyncio
 import importlib
+import threading
 import json
 import sys
 import types
@@ -16,7 +18,7 @@ class ControlParityTests(unittest.IsolatedAsyncioTestCase):
     setUp=lifecycle.LifecycleTests.setUp
     approve=lifecycle.LifecycleTests.approve
 
-    async def invoke(self,action):
+    async def invoke(self,action,data=None,*,method="POST",path=None,headers=None):
         handlers={}
         class Router:
             def get(self,path):return self.capture('GET',path)
@@ -28,10 +30,52 @@ class ControlParityTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules,server=server),patch.object(routes,'root',return_value=self.root), \
              patch.object(runner,'busy',return_value=True),patch.object(runner,'make_client',side_effect=AssertionError('No compute')):
             routes.register()
-            path='/h3talk/project/{pid}/reveal-final' if action=='reveal-final' else '/h3talk/project/{pid}/{action}'
-            request=types.SimpleNamespace(path='/h3talk/test',match_info={'pid':self.pid,'action':action},json=AsyncMock(return_value={}))
-            response=await handlers['POST',path](request)
+            if path is None:
+                path='/h3talk/project/{pid}/reveal-final' if action=='reveal-final' else '/h3talk/project/{pid}/{action}'
+            request=types.SimpleNamespace(method=method,headers=headers or {},host='localhost:8188',content_type='application/json',path='/h3talk/test',match_info={'pid':self.pid,'action':action,'name':action},json=AsyncMock(return_value=data or {}))
+            response=await handlers[method,path](request)
+        if path=='/h3talk/assets/{name}':
+            return response.status,response
         return response.status,json.loads(response.text)
+
+    async def test_talking_rename_roundtrip_retains_fingerprint_and_project_id(self):
+        before=project.read_plan(self.root,self.pid)
+        path='/h3talk/project/{pid}/rename'
+        status,_=await self.invoke('rename',{'name':'wrong'},path=path,headers={'Origin':'https://elsewhere.test'})
+        self.assertEqual(status,400)
+        status,_=await self.invoke('rename',{'name':'  访谈  '},path=path)
+        self.assertEqual(status,200)
+        state=project.read_plan(self.root,self.pid)
+        self.assertEqual(state.pop('name'),'访谈')
+        self.assertEqual(before,state)
+        _,items=await self.invoke('',method='GET',path='/h3talk/projects')
+        self.assertEqual((items[0]['id'],items[0]['name']),(self.pid,'访谈'))
+
+    async def test_css_is_loadable_by_registered_asset_name(self):
+        html=(routes.WEB/'talking_panel.html').read_text(encoding='utf8')
+        self.assertNotIn('/extensions/',html)
+        for name in ('h3lv.css','talking_panel.css'):
+            status,response=await self.invoke(name,method='GET',path='/h3talk/assets/{name}')
+            self.assertEqual(status,200)
+            self.assertTrue(response._path.is_file())
+            self.assertIn('/h3talk/assets/'+name,html)
+
+    async def test_assembly_runs_off_event_loop_with_global_lock_available(self):
+        from h3talk_test.talking_rh import canvas
+        loop_thread=threading.get_ident()
+        entered,release=threading.Event(),threading.Event()
+        def assemble(*_):
+            self.assertNotEqual(threading.get_ident(),loop_thread)
+            entered.set()
+            if not release.wait(5):raise AssertionError('event loop or global lock stalled')
+        with patch.object(canvas,'assemble_ready_project',side_effect=assemble):
+            task=asyncio.create_task(self.invoke('assemble'))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait,3))
+                with runner.LOCK:
+                    self.assertEqual(project.read_plan(self.root,self.pid)['id'],self.pid)
+            finally:release.set()
+            self.assertEqual((await task)[0],200)
 
     async def test_stop_and_pause_keep_the_running_task_and_stop_has_priority(self):
         plan=project.read_plan(self.root,self.pid)

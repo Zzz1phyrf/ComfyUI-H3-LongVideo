@@ -28,3 +28,18 @@ export function alignProjectNode(node) {
   if(computed)node.setSize?.([Math.max(420,node.size?.[0] || 0,computed[0]),computed[1]]);
   node.setDirtyCanvas?.(true,true);
 }
+
+export function projectLabel(project, fallback) {
+  if (!project.name) return fallback;
+  const date = new Date(project.created * 1000).toLocaleString();
+  return [project.name, date, project.duration.toFixed(2) + "秒", project.count + "段"].join(" · ");
+}
+
+export async function renameProject(project, basePath, request) {
+  if (!project) return false;
+  const value = window.prompt("项目名称（最多 80 个字符，留空恢复默认显示）", project.name || "");
+  if (value === null || value.trim() === (project.name || "")) return false;
+  const result = await request(basePath + "/project/" + encodeURIComponent(project.id) + "/rename", {name:value.trim()});
+  project.name = result.name;
+  return true;
+}

@@ -1,12 +1,15 @@
 """Single RH task transport. Credentials and result URLs are never persisted."""
 import json
 import logging
+import socket
+import ssl
 from pathlib import Path
 import time
 from urllib.parse import urlsplit
 import uuid
 
 import requests
+from urllib3.exceptions import NewConnectionError
 from ..rh_credentials import api_key
 from ..diagnostics import redact
 
@@ -69,6 +72,24 @@ def validate_config(config):
         raise ValueError('RH实例类型无效。')
 
 
+def creation_not_sent(exc):
+    if isinstance(exc, requests.ConnectTimeout):
+        return True
+    # requests wraps connection setup failures in urllib3 MaxRetryError.reason.
+    causes = [exc]
+    seen = set()
+    while causes:
+        cause = causes.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        if isinstance(cause, (NewConnectionError, ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)):
+            return True
+        causes.extend(e for e in (*cause.args, cause.__cause__, getattr(cause, 'reason', None))
+                      if isinstance(e, BaseException))
+    return False
+
+
 class Client:
     def __init__(self,config):
         validate_config(config)
@@ -96,6 +117,10 @@ class Client:
                 try:data = response.json()
                 except ValueError:pass
             detail = response_reason(data, self.key, response.status_code if response is not None else None)
+            if path == '/task/openapi/create':
+                status = response.status_code if response is not None else None
+                if (status is not None and 400 <= status < 500 and status != 408) or creation_not_sent(exc):
+                    raise Rejected(f'RH建单未成功：{detail}。请处理原因后手动重试。') from None
             raise error(f'RH请求或返回内容未能确认：{detail}。任务ID如已保存，继续时只查询该任务；不会自动重建。') from None
 
     def upload(self,path):
@@ -132,7 +157,10 @@ class Client:
             'workflowId':self.config['workflow_id'],'workflow':json.dumps(graph,ensure_ascii=False),
             'nodeInfoList':overrides,
             'instanceType':self.config['instance_type'],'addMetadata':True,'apiKey':self.key},120)
-        if data.get('code')!=0:
+        code = data.get('code')
+        if type(code) is not int and not (isinstance(code,str) and code.lstrip('-').isdigit()):
+            raise RemoteError('RH未返回有效建单状态，创建结果未知；请核对原任务。')
+        if int(code)!=0:
             raise Rejected('RH拒绝创建任务：'+response_reason(data,self.key))
         record = data.get('data')
         task_id = str(record.get('taskId') or '') if isinstance(record,dict) else ''

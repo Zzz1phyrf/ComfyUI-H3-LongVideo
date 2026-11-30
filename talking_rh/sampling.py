@@ -111,12 +111,20 @@ def verify(snapshot):
 def summary(snapshot):
     verify(snapshot);graph=snapshot['graph'];sampler,_=binding(graph)
     inputs=graph[sampler]['inputs']
+    loras=[]
+    for node in graph.values():
+        values=node['inputs']
+        if node['class_type'] in ('LoraLoaderModelOnly','LoraLoader'):
+            loras.append({'name':values['lora_name'],'strength':values['strength_model']})
+        elif node['class_type']=='Power Lora Loader (rgthree)':
+            for slot in values.values():
+                if isinstance(slot,dict) and slot.get('on') and slot.get('lora') and slot['lora'] != 'None':
+                    loras.append({'name':slot['lora'],'strength':slot.get('strength',1.)})
     return {'source_sampler_id':sampler,'sampler_class':graph[sampler]['class_type'],'sha256':snapshot['sha256'],
             'models':[n['inputs']['unet_name'] for n in graph.values() if n['class_type']=='UNETLoader'],
-            'loras':[{'name':n['inputs']['lora_name'],'strength':n['inputs']['strength_model']}
-                     for n in graph.values() if n['class_type']=='LoraLoaderModelOnly'],
+            'loras':loras,
             'schedulers':[{'class_type':n['class_type'],'inputs':n['inputs']} for n in graph.values()
-                          if n['class_type'] in ('BasicScheduler','H3SigmaRefiner')],
+                          if n['class_type'] in ('BasicScheduler','H3SigmaRefiner','MiniMaxH3SigmaShift')],
             'avatar':{k:v for k,v in inputs.items() if not link(v,graph)}}
 
 

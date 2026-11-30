@@ -3,7 +3,7 @@ import {api} from "../../scripts/api.js";
 import {syncHiddenWidgetConnections} from "./widget_visibility.js";
 import {talkingStatus} from './talking_status.js';
 import {setTalkingStatus} from './talking_progress.js';
-import {alignProjectNode} from './node_ui.js';
+import {alignProjectNode, projectLabel, renameProject} from './node_ui.js';
 import {downloadErrorLog,reportUiError} from './diagnostics.js';
 import {referenceCaptureId,referenceBranch,captureReference} from './reference_sync.js';
 
@@ -156,7 +156,7 @@ async function syncReference(node,expectedId=projectId(node)) {
       node.widgets.find(w=>w.name==='project_id').value=result.plan.id;
       node.setDirtyCanvas?.(true,true);
     }
-    status(node,result.status==='forked'?'已使用新图创建重做版本 · 切点保留，旧项目保留':
+    status(node,result.status==='forked'?'已使用新图创建重做版本 · 点击“开始 / 继续生成”生成新版，旧项目保留':
       result.status==='updated'?'参考图已更新 · 音频和切点保持不变':talkingStatus(result.plan));
     syncTalkingVideo(node,result.plan);
     return result;
@@ -251,6 +251,12 @@ function updateMode(node) {
   for (const widget of node.widgets || []) {
     // Keep serialized legacy strategy values for old graphs, never expose a
     // switch that would require replacing the downstream conditioning graph.
+    if (widget.name === 'audio_processing' && node.comfyClass === 'H3LVTalkingAvatar') {
+      const strategy = node.widgets.find(item => item.name === 'generation_strategy')?.value;
+      const anchored = ['原图首尾锚定', '原图首尾锚定（RH测试）'].includes(strategy);
+      widget.options = {...widget.options, values:anchored ? ['直接使用'] : ['直接使用', '提取人声']};
+      widget.label = anchored ? (widget.value === '提取人声' ? '首尾锚定请改为直接使用' : '音频处理（首尾锚定使用原声）') : '音频处理';
+    }
     if(widget.name==='project_id' || widget.name==='generation_strategy') {
       widget.hidden=true;widget.computeSize=()=>[0,-4];continue;
     }
@@ -291,12 +297,20 @@ async function showPanel(node) {
   select.replaceChildren();
   for(const item of projects) {
     const option=document.createElement('option');option.value=item.id;
-    option.textContent=`${new Date(item.created*1000).toLocaleString()} · ${item.duration.toFixed(2)}秒 · ${item.count}段 · ${item.id.slice(0,8)}`;
+    option.textContent=projectLabel(item, `${new Date(item.created*1000).toLocaleString()} · ${item.duration.toFixed(2)}秒 · ${item.count}段 · ${item.id.slice(0,8)}`);
     select.append(option);
   }
   select.value=projectId(node);
   }
   populateProjects();
+  const rename=document.createElement('button');rename.textContent='重命名';rename.className='h3lv-button project-rename';
+  rename.onclick=async()=>{
+    rename.disabled=true;
+    try {
+      if (await renameProject(projects.find(item=>item.id===select.value), '/h3talk', request)) populateProjects();
+    } catch(error){await showMessage({title:'重命名失败',message:error.message,tone:'error'});}
+    finally{rename.disabled=false;}
+  };
   const manage=document.createElement('button');manage.textContent='管理项目';manage.className='h3lv-button project-manager';
   const close = document.createElement("button"); close.textContent = "关闭";close.className='h3lv-button h3talk-close';
   close.onclick = () => overlay.remove();
@@ -330,7 +344,7 @@ async function showPanel(node) {
     try {
       if(typeof app.h3lvProjectManager!=='function')throw new Error('项目管理尚未加载，请刷新页面。');
       const result=await app.h3lvProjectManager(projectId(node),'/h3talk');
-      if(!result?.deleted?.length)return;
+      if(!result?.deleted?.length && !result?.renamed)return;
       if(result.deleted.includes(projectId(node))) {
         node.widgets.find(widget=>widget.name==='project_id').value='';
         status(node,'当前项目已删除 · 请重新分析并分段');
@@ -343,7 +357,7 @@ async function showPanel(node) {
       projects=await request('/h3talk/projects');populateProjects();
     } catch(error){await showMessage({title:'项目管理失败',message:error.message,tone:'error'});}finally{manage.disabled=false;}
   };
-  toolbar.append(label,select,manage,close);content.append(toolbar,frame); overlay.append(content); document.body.append(overlay);
+  toolbar.append(label,select,rename,manage,close);content.append(toolbar,frame); overlay.append(content); document.body.append(overlay);
 }
 
 app.registerExtension({
@@ -416,7 +430,7 @@ app.registerExtension({
       const labels={backend:'生成后端',workflow_id:'RH 工作流 ID',region:'RH 区域',instance_type:'RH 实例',audio_processing:'音频处理',generation_strategy:'生成策略'};
       for(const widget of this.widgets || [])if(labels[widget.name])widget.label=labels[widget.name];
       updateMode(this);
-      for (const mode of this.widgets.filter(w=>["execution_mode","continuation_mode","backend"].includes(w.name))) {
+      for (const mode of this.widgets.filter(w=>["execution_mode","continuation_mode","backend","audio_processing"].includes(w.name))) {
         const callback=mode.callback;
         mode.callback=(...args)=>{callback?.apply(this,args);updateMode(this);app.graph.setDirtyCanvas(true,true);};
       }

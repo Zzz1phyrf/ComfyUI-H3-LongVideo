@@ -387,8 +387,7 @@
         "project_id": "",
         "fixed_prompt": "The camera stays fixed, with framing consistent with the reference image. The person speaks naturally with natural hand gestures. Their appearance, clothing colors, background and lighting remain consistent throughout.",
         "audio_processing": "直接使用",
-        "generation_strategy": "原图首尾锚定",
-        "RH API 设置": null
+        "generation_strategy": "原图首尾锚定"
       },
       "color": "#263b4b",
       "bgcolor": "#1c2b36",

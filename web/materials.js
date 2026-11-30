@@ -136,5 +136,12 @@ export function materialEditor(parent, {projectId, index = 0, refs = [], note = 
   };
   render();
   return {refs:value, note:textarea, source:sourceSelect, renderRefs:render,
+    inheritedText: () => inherited() ? currentText() : "",
+    remapInherited(before, after) {
+      if (!inherited()) return;
+      // The textarea still contains the text from before the default images moved.
+      const updated = remapImageMentions(textarea.value, before, after);
+      if (updated !== currentText()) setText(updated);
+    },
     getNote: () => customNote, getRequest: () => shotRequest};
 }

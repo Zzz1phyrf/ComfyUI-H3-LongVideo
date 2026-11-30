@@ -7,9 +7,9 @@ from pathlib import Path
 import time
 import uuid
 
-from .core import (LOCK, fingerprint, inside, project_path, read_plan,
-                   request_regeneration, write_plan)
+from .core import LOCK, fingerprint, inside, project_path, read_plan, write_plan
 from .talking_rh.remote import Client, Rejected, validate_config
+from .diagnostics import error_text
 from .storage import MV_PREFIX
 
 TERMINAL = {'completed', 'failed', 'rejected'}
@@ -146,9 +146,12 @@ def binding(graph, vocal_reference=True):
 
 
 def graph_fingerprint(snapshot):
-    graph = copy.deepcopy(snapshot.get('remote_graph') or {})
+    from .controller import upstream_generation_graph
+    source = snapshot.get('remote_graph') or {}
+    output = snapshot.get('binding', {}).get('output') or next(
+        (key for key, value in source.items() if value.get('class_type') == 'SaveVideo'), '')
+    graph = upstream_generation_graph(source, str(output))
     for value in graph.values():
-        value.pop('_meta', None)
         inputs = value.get('inputs', {})
         kind = value.get('class_type')
         if kind in ('LoadImage','LoadAudio'):
@@ -180,7 +183,8 @@ def start(root, pid, payload, server):
     with LOCK:
         if pid in controller.TASKS:
             raise ValueError('该项目已经在生成中。')
-        plan = read_plan(root,pid)
+        plan = controller.read_idle_plan(root,pid)
+        controller.check_audio_processing(plan, payload.get("prompt", {}))
         if plan.get('run_status') == 'merging':
             raise ValueError('正在合并最终视频，请等待合并完成。')
         from .nodes import require_mv_mode
@@ -214,12 +218,12 @@ def start(root, pid, payload, server):
                 require_settled(plan)
         if only is not None and not 0 <= int(only) < len(plan['segments']):
             raise ValueError('分段编号无效。')
-        controller.validate_generation_materials(plan,directory, [int(only)] if only is not None else None)
-        if previous and previous.get('backend') != 'runninghub':
-            for row in plan['segments']:
-                request_regeneration(row,'生成后端已切换为RunningHub')
-            if plan.get('final_video'):
-                plan['final_stale'] = True
+        indices = [int(only)] if only is not None else [
+            i for i, row in enumerate(plan['segments'])
+            if row.get('needs_regeneration') or row.get('job', {}).get('status') != 'completed']
+        if not indices and plan.get('final_video') and not plan.get('final_stale') and Path(plan['final_video']).is_file():
+            return
+        controller.validate_generation_materials(plan, directory, indices)
         save(path,snapshot)
         plan.update(run_status='running',pause_requested=False,stop_requested=False,error='',
                     generation_backend='runninghub',video_output_id=snapshot['video_id'])
@@ -236,16 +240,8 @@ async def prepare(root,pid,snapshot,client):
     if not any(pending(row.get('job')) for row in plan['segments']):
         graph = await asyncio.to_thread(client.workflow)
         mapping = binding(graph)
-        previous = snapshot.get('generation_graph_fingerprint')
         snapshot.update(remote_graph=graph,binding=mapping)
-        current = graph_fingerprint(snapshot)
-        if previous and previous != current:
-            for row in plan['segments']:
-                request_regeneration(row,'RH工作流或提示词配置已修改')
-            if plan.get('final_video'):
-                plan['final_stale'] = True
-            write_plan(root,plan)
-        snapshot['generation_graph_fingerprint'] = current
+        snapshot['generation_graph_fingerprint'] = graph_fingerprint(snapshot)
         save(project_path(root,pid)/'state/queue_snapshot.json',snapshot)
     binding(snapshot['remote_graph'])
     client.config.update(seed=snapshot['binding']['seed'],seed_node=snapshot['binding']['sampler'])
@@ -271,7 +267,7 @@ def build_segment(root,pid,index,snapshot,client,folder,seed_row=None):
     graph, mapping = copy.deepcopy(snapshot['remote_graph']), snapshot['binding']
     if seed_row is not None:
         from .segment_seeds import apply_seed_overrides
-        apply_seed_overrides(graph,seed_row)
+        apply_seed_overrides(graph,seed_row,backend='runninghub')
     report(root,pid,'upload',index)
     for value, key, name in zip(loaded[:2],('original','vocals'),('original.wav','vocals.wav')):
         path = folder/name
@@ -353,7 +349,7 @@ async def segment(root,pid,index,snapshot,client):
         try:
             task_id = await asyncio.to_thread(client.create,graph)
         except Rejected as exc:
-            job.update(status='failed',provider_status='REJECTED',error=str(exc))
+            job.update(status='failed',provider_status='REJECTED',error=error_text(exc))
             plan = read_plan(root,pid);plan['segments'][index]['job'] = job;write_plan(root,plan)
             raise
         job.update(task_id=task_id,status='submitted')
@@ -392,16 +388,16 @@ async def segment(root,pid,index,snapshot,client):
     path = folder/'raw.mp4'
     report(root,pid,'download',index)
     await asyncio.to_thread(client.download,outputs[0]['url'],path)
+    from .controller import command, InvalidMediaError
     report(root,pid,'validate',index)
     try:
         audit = await asyncio.to_thread(validate_output,path,graph,row,snapshot['binding'])
-    except ValueError as exc:
+    except (ValueError, InvalidMediaError) as exc:
         plan = read_plan(root,pid)
-        plan['segments'][index]['job'].update(status='failed',provider_status='INVALID_OUTPUT',error=str(exc))
+        plan['segments'][index]['job'].update(status='failed',provider_status='INVALID_OUTPUT',error=error_text(exc))
         write_plan(root,plan)
         raise
     save(folder/'execution_audit.json',audit)
-    from .controller import command
     preview = folder/'preview.mp4'
     if not preview.exists():
         temporary = folder/'preview.tmp.mp4'

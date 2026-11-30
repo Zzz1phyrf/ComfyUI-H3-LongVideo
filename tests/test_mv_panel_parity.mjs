@@ -10,11 +10,11 @@ function element(tag,text,parent) {
     setAttribute(){},replaceChildren(){this.children=[];},append(child){this.children.push(child);}};
   parent?.append(node);return node;
 }
-function harness(plan,request) {
+function harness(plan,request,confirmDialog=async()=>true) {
   const content=element('main');
-  return Function('element','content','request','endpoint','busy','actionButton','load',
-    `let plan=${JSON.stringify(plan)},dirty=false;${helpers}\n${footer}\nreturn {projectSettings,settingsText,recovery,recoverButton,recoveryIndex,recoveryId,setPlan:value=>plan=value};`)(
-      element,content,request,path=>path,()=>false,(parent,label,fn)=>{const node=element('button',label,parent);node.onclick=fn;return node;},async()=>{});
+  return Function('element','content','request','endpoint','busy','actionButton','load','confirmDialog',
+    `let plan=${JSON.stringify(plan)},dirty=false;${helpers}\n${footer}\nreturn {projectSettings,settingsText,recovery,recoverButton,clearUnknown,recoveryIndex,recoveryId,setPlan:value=>plan=value};`)(
+      element,content,request,path=>path,()=>false,(parent,label,fn)=>{const node=element('button',label,parent);node.onclick=fn;return node;},async()=>{},confirmDialog);
 }
 
 test('MV footer exposes both sections and renders saved parameters',async()=>{
@@ -50,4 +50,16 @@ test('segment statuses use Chinese and show stale completed takes as pending red
   assert.equal(status({needs_regeneration:true,job:{status:'completed',video:'old.mp4'}}),'待重做');
   assert.equal(status({job:{status:'creating_unknown'}}),'创建结果未知');
   assert.equal(status({job:{status:'submitted'}}),'已提交，待获取结果');
+});
+
+test('releasing an unknown task requires explicit confirmation and the current creation record',async()=>{
+  const calls=[];
+  const plan={id:'p',segments:[{index:2,job:{backend:'runninghub',status:'creating_unknown',created:57}}]};
+  for(const decision of [false,true]){
+    const ui=harness(plan,async(...args)=>calls.push(args),async()=>decision);
+    ui.recoveryIndex.value='2';
+    await ui.clearUnknown.onclick();
+    assert.equal(calls.length,Number(decision));
+  }
+  assert.deepEqual(calls[0],['/rh-recover',{index:2,confirmed_no_task:true,expected_created:57}]);
 });

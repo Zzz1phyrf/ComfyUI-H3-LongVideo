@@ -9,7 +9,8 @@ import numpy as np
 from PIL import Image
 import soundfile as sf
 
-from ..core import LOCK, audio_file, inside, project_path, read_plan, write_plan
+from .project import operation_lock
+from ..core import audio_file, inside, project_path, read_plan, write_plan
 from . import flat, project, runner
 
 
@@ -42,7 +43,7 @@ def update(root,pid,picture,expected_fingerprint,*,confirmed_sha256=None):
     directory=project_path(root,pid)
     picture=picture.convert('RGB')
     candidate=hashlib.sha256(str(picture.size).encode()+picture.tobytes()).hexdigest()
-    with LOCK,runner.claim(directory):
+    with operation_lock(pid),runner.claim(directory):
         plan=read_plan(root,pid)
         if project.fingerprint(plan)!=expected_fingerprint:
             raise ValueError('项目已在其他窗口改变，请刷新后重新同步参考图。')

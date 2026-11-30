@@ -75,7 +75,7 @@ async def run_case(output_root, label, output_type, container="auto", extra_outp
     root = plugin_nodes.data_root()
     plan = core.decorate({
         "id": uuid.uuid4().hex, "sample_rate": 48000, "samples": 144000, "duration": 3,
-        "mode": "speaking", "max_seconds": 5, "target_seconds": 5,
+        "mode": "singing", "max_seconds": 5, "target_seconds": 5,
         "created": 0, "revision": 1, "approved": False, "run_status": "draft",
         "director": {"performance_intensity": "auto", "note": "",
                      "rule_config": rules.default_config(), "schedule_seed": "smoke", "rule_revision": "test"},
@@ -94,7 +94,7 @@ async def run_case(output_root, label, output_type, container="auto", extra_outp
     prompt = {
         "0": {"class_type": "H3LVSmokeAudio", "inputs": {}},
         "1": {"class_type": "H3LVUnified", "inputs": {
-            "audio": ["0", 0], "mode": "speaking", "max_seconds": 5., "target_seconds": 5.,
+            "audio": ["0", 0], "mode": "singing", "max_seconds": 5., "target_seconds": 5.,
             "asr_python": "", "asr_model": "", "asr_device": "cpu",
             "director_mode": "本地规则", "project_id": plan["id"], "segment_index": 0}},
         "2": {"class_type": "H3LVSmokeFrames", "inputs": {"frames": ["1", 2], "audio": ["1", 0]}},
@@ -177,7 +177,7 @@ async def run_case(output_root, label, output_type, container="auto", extra_outp
         plugin_routes.register_routes()
         handler = next(route.handler for route in server.routes
                        if route.path == "/h3lv/project/{project_id}/assemble")
-        response = await handler(types.SimpleNamespace(match_info={"project_id": plan["id"]}))
+        response = await handler(types.SimpleNamespace(method="POST",headers={},content_type="application/json",match_info={"project_id": plan["id"]}))
         assert response.status == 200, response.text
         reassembled = json.loads(response.text)
         assert reassembled["video_output_id"] == "4"

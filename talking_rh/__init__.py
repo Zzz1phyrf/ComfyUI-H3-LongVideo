@@ -253,7 +253,7 @@ class TalkingAvatar(TalkingRH):
         required['backend']=(['本地','RunningHub'],{'tooltip':'本地使用右侧模型和采样链路；RH使用保存的云端工作流，右侧链路不执行。'})
         required.update({key:old['required'][key] for key in ('workflow_id','region','instance_type','project_id')})
         required['fixed_prompt']=old['optional']['fixed_prompt']
-        required['audio_processing']=(['直接使用','提取人声'],{'default':'直接使用','tooltip':'干声直接使用；带背景音乐时提取人声。仅创建新项目时处理整条音频一次。'})
+        required['audio_processing']=(['直接使用','提取人声'],{'default':'直接使用','tooltip':'原图首尾锚定使用完整原声；原有续接策略可选择提取人声，新建项目时处理一次。'})
         return {'required':required,'optional':{'generation_strategy':([flat.LEGACY,*flat.MODES],{'default':flat.LEGACY})},'hidden':old['hidden']}
 
     @classmethod

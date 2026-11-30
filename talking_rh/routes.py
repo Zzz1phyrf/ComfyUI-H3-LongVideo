@@ -7,11 +7,11 @@ import uuid
 import numpy as np
 import soundfile as sf
 
-from ..core import LOCK, audio_file, inside, project_path, read_plan, write_plan, output_preview
+from ..core import LOCK, audio_file, inside, project_name, project_path, read_plan, write_plan, output_preview
 from . import root
 from . import project, runner, overlap, prompts
 from .. import rh_credentials
-from ..storage import comfy_output, final_file, project_plans
+from ..storage import comfy_output, final_file, project_plans, validate_write_request
 
 WEB = Path(__file__).resolve().parents[1]/'web'
 
@@ -49,7 +49,7 @@ def project_list():
         except (ValueError, OSError):
             continue
         if plan.get('kind') != 'talking_rh': continue
-        items.append({'id':pid, 'created':plan.get('created',0), 'duration':plan['duration'],
+        items.append({'id':pid, 'name':plan.get('name',''), 'created':plan.get('created',0), 'duration':plan['duration'],
                       'count':len(plan['segments']), 'run_status':plan['run_status']})
     return sorted(items, key=lambda item:item['created'], reverse=True)
 
@@ -105,6 +105,7 @@ def register():
 
     async def endpoint(request,fn):
         try:
+            validate_write_request(request)
             return await fn()
         except web.HTTPException:
             raise
@@ -117,7 +118,7 @@ def register():
     @routes.get('/h3talk/assets/{name}')
     async def asset(request):
         name=request.match_info['name']
-        if name not in ('talking_panel.js','talking_status.js','talking_progress.js','timeline.js','progress.js'):
+        if name not in ('talking_panel.js','talking_status.js','talking_progress.js','timeline.js','progress.js','h3lv.css','talking_panel.css'):
             raise web.HTTPNotFound()
         return web.FileResponse(WEB/name)
 
@@ -131,6 +132,24 @@ def register():
     @routes.get('/h3talk/projects')
     async def projects(request):
         async def action(): return web.json_response(await asyncio.to_thread(project_list))
+        return await endpoint(request, action)
+
+    @routes.post('/h3talk/project/{pid}/rename')
+    async def rename(request):
+        async def action():
+            pid = request.match_info['pid']
+            payload = await request.json()
+            name = project_name(payload.get('name') if isinstance(payload,dict) else None)
+            def save():
+                directory = project_path(root(), pid)
+                with project.operation_lock(pid), runner.claim(directory):
+                    plan = read_plan(root(), pid)
+                    if plan.get('kind') != 'talking_rh':
+                        raise ValueError('不是口播项目。')
+                    plan['name'] = name
+                    write_plan(root(), plan)
+            await asyncio.to_thread(save)
+            return web.json_response({'id': pid, 'name': name})
         return await endpoint(request, action)
 
     @routes.get('/h3talk/projects/manage')
@@ -157,16 +176,17 @@ def register():
     async def get(request):
         async def action():
             try:
-                plan=read_plan(root(),request.match_info['pid'])
+                pid=request.match_info['pid']
+                value=await asyncio.to_thread(lambda: public(read_plan(root(),pid)))
             except FileNotFoundError:
                 return web.json_response({'code':'PROJECT_NOT_FOUND',
                     'error':'本机未找到工作流绑定的口播项目，请按当前音频和参考图重新分析并分段。'},status=404)
-            return web.json_response(public(plan))
+            return web.json_response(value)
         return await endpoint(request,action)
 
     @routes.get('/h3talk/project/{pid}/waveform')
     async def waveform(request):
-        async def action():
+        def generate():
             directory=project_path(root(),request.match_info['pid'])
             plan=read_plan(root(),request.match_info['pid'])
             start=float(request.query.get('start',0));end=float(request.query.get('end',plan['duration']))
@@ -178,11 +198,11 @@ def register():
             values=np.array([float(v.max()) for v in np.array_split(signal,min(2500,len(signal)))])
             values=np.clip(values/max(float(np.percentile(values,99)),1e-8),0,1).tolist()
             return web.json_response({'waveform':{'original':values,'vocals':values}})
-        return await endpoint(request,action)
+        return await endpoint(request,lambda: asyncio.to_thread(generate))
 
     @routes.get('/h3talk/project/{pid}/audio-preview')
     async def audio_preview(request):
-        async def action():
+        def generate():
             plan=read_plan(root(),request.match_info['pid']);directory=project_path(root(),plan['id'])
             start=float(request.query['start']);end=float(request.query['end'])
             if not math.isfinite(start) or not math.isfinite(end) or not 0<=start<end<=plan['duration']:
@@ -198,7 +218,7 @@ def register():
                 try:sf.write(temporary,wave,sr,subtype='PCM_16');temporary.replace(target)
                 finally:temporary.unlink(missing_ok=True)
             return web.FileResponse(target)
-        return await endpoint(request,action)
+        return await endpoint(request,lambda: asyncio.to_thread(generate))
 
     @routes.get('/h3talk/project/{pid}/prompts')
     async def prompt_versions(request):
@@ -255,21 +275,26 @@ def register():
             picture=await asyncio.to_thread(references.read_capture,data.get('image'))
             result=await asyncio.to_thread(references.update,root(),request.match_info['pid'],picture,
                 data.get('expected_fingerprint'),confirmed_sha256=data.get('confirmed_sha256'))
-            result['plan']=public(result['plan'])
+            result['plan']=await asyncio.to_thread(public,result['plan'])
             return web.json_response(result)
         return await endpoint(request,action)
 
     @routes.post('/h3talk/project/{pid}/{action}')
     async def post(request):
-        async def action():
-            pid=request.match_info['pid'];name=request.match_info['action'];data=await request.json()
-            with LOCK:
+        pid=request.match_info['pid'];name=request.match_info['action']
+        def perform(data):
+            if name == 'assemble':
+                from .canvas import assemble_project
+                assemble_project(root(),pid)
+                return public(read_plan(root(),pid))
+            with project.operation_lock(pid):
                 plan=read_plan(root(),pid)
                 if name in ('pause','stop'):
-                    plan[name+'_requested']=True
-                    if plan['run_status'] in ('running','pausing','stopping'):
-                        plan['run_status']='stopping' if plan.get('stop_requested') else 'pausing'
-                    write_plan(root(),plan)
+                    def halt(current):
+                        current[name+'_requested']=True
+                        if current['run_status'] in ('running','pausing','stopping'):
+                            current['run_status']='stopping' if current.get('stop_requested') else 'pausing'
+                    runner.change(root(),pid,halt)
                 elif name=='run':
                     from . import flat
                     if flat.enabled(plan) and not data.get('expected_fingerprint'):
@@ -311,9 +336,9 @@ def register():
                             raise ValueError('请为创建结果未知的片段填写有效RH任务ID。')
                         job.update(task_id=task_id,status='submitted')
                         write_plan(root(),plan)
-                    elif name=='assemble':
-                        from .canvas import assemble_project
-                        assemble_project(root(),pid)
                     else:raise ValueError('操作无效。')
-            return web.json_response(public(read_plan(root(),pid)))
+            return public(read_plan(root(),pid))
+        async def action():
+            data = await request.json()
+            return web.json_response(await asyncio.to_thread(perform,data))
         return await endpoint(request,action)

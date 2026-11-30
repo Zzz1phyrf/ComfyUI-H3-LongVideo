@@ -24,6 +24,68 @@ class MVRerollTests(unittest.IsolatedAsyncioTestCase):
     setUp = mv_panel.PanelParityTests.setUp
     invoke = mv_panel.PanelParityTests.invoke
 
+    def test_fingerprint_only_tracks_generation_ancestors_and_effective_sampler_settings(self):
+        graph={'1':{'class_type':'H3LVUnified','inputs':{}},
+               '2':{'class_type':'SamplerCustom','inputs':{'noise_seed':1,'steps':4,'positive':['1',0]}},
+               '7':{'class_type':'VHS_VideoCombine','inputs':{'images':['2',0],'frame_rate':24}},
+               '9':{'class_type':'PreviewImage','inputs':{'text':'unused'}}}
+        snapshot={'loader_id':'1','video_id':'7','prompt':graph}
+        original=controller.generation_graph_fingerprint(snapshot)
+        graph['2']['inputs'].update(noise_seed=47,seed=22,selflift_tiling_plan='changed',selflift_seam_diag='other')
+        graph['7']['inputs']['video-preview']={'file':'last.mp4'}
+        graph['1']['inputs']['audioUI']='preview-playhead'
+        graph['9']['inputs']['text']='edited'
+        self.assertEqual(controller.generation_graph_fingerprint(snapshot),original)
+        graph['2']['inputs']['steps']=8
+        self.assertNotEqual(controller.generation_graph_fingerprint(snapshot),original)
+
+    async def test_changed_rh_snapshot_leaves_nonselected_completed_takes_intact(self):
+        mv=importlib.import_module(controller.__package__+'.mv_rh')
+        row=self.plan['segments'][1]
+        row['needs_regeneration']=True
+        self.plan['run_only_segment']=1
+        core.write_plan(self.root,self.plan)
+        graph={'1':{'class_type':'SelfLiftAvatarH3Sampler','inputs':{'seed':8,'cfg':2}},
+               '2':{'class_type':'SaveVideo','inputs':{'video':['1',0]}}}
+        snapshot={'remote':{},'prompt_source':{},'remote_graph':graph,'generation_graph_fingerprint':'legacy'}
+        client=Mock(config={});client.workflow.return_value=graph
+        with patch.object(mv,'binding',return_value={'seed':8,'sampler':'1','output':'2'}):
+            await mv.prepare(self.root,self.plan['id'],snapshot,client)
+        self.assertEqual(core.read_plan(self.root,self.plan['id']),self.plan)
+        saved=json.loads((self.directory/'state/queue_snapshot.json').read_text(encoding='utf8'))
+        fingerprint=mv.graph_fingerprint(saved)
+        saved['remote_graph']['1']['inputs']['seed']=456
+        self.assertEqual(mv.graph_fingerprint(saved),fingerprint)
+        saved['remote_graph']['1']['inputs']['cfg']=3
+        self.assertNotEqual(mv.graph_fingerprint(saved),fingerprint)
+
+    async def test_prequeue_failure_and_pause_keep_old_completed_job(self):
+        pid=self.plan['id']
+        snapshot={'loader_id':'1','video_id':'7','prompt':{
+            '1':{'class_type':'H3LVUnified','inputs':{}},
+            '2':{'class_type':'SamplerCustom','inputs':{'noise_seed':8}},
+            '7':{'class_type':'VHS_VideoCombine','inputs':{'images':['2',0]}}}}
+        (self.directory/'state/queue_snapshot.json').write_text(json.dumps(snapshot))
+        previous=self.plan['segments'][1]['job']
+        async def stop_before_submit(*_):
+            plan=core.read_plan(self.root,pid);plan['pause_requested']=True;core.write_plan(self.root,plan)
+            return True,None,['7'],{}
+        async def fail(*_):raise ValueError('invalid before enqueue Bearer test-fixture')
+        for validate,status in ((fail,'failed'),(stop_before_submit,'paused')):
+            core.write_plan(self.root,self.plan)
+            await self.invoke('retry',{'index':1})
+            server=Mock()
+            with patch.dict(sys.modules,execution=types.SimpleNamespace(validate_prompt=validate),
+                            folder_paths=types.SimpleNamespace(get_output_directory=lambda:str(self.root))):
+                await controller.execute_project(self.root,pid,server)
+            saved=core.read_plan(self.root,pid)
+            self.assertEqual(saved['segments'][1]['job'],previous)
+            self.assertTrue(saved['segments'][1]['needs_regeneration'])
+            self.assertEqual(saved['run_status'],status,saved.get('error'))
+            self.assertNotIn('test-fixture',(self.directory/'state/segments.json').read_text(encoding='utf8'))
+            self.assertEqual(saved['final_video'],self.plan['final_video'])
+            server.prompt_queue.put.assert_not_called()
+
     async def test_real_redo_route_and_local_queue_change_only_selected_seed(self):
         snapshot = {'loader_id':'1', 'video_id':'7', 'prompt': {
             '1':{'class_type':'H3LVUnified','inputs':{}},
@@ -68,6 +130,14 @@ class MVRerollTests(unittest.IsolatedAsyncioTestCase):
         saved=core.read_plan(self.root,self.plan['id'])['segments'][1]
         self.assertEqual(saved['seed_overrides'],{'261':3456})
         self.assertFalse(saved.get('reroll_pending'))
+        # This legacy job has no sampler context. Its failed RH task still records the backend.
+        seeds = importlib.import_module(controller.__package__+'.segment_seeds')
+        graph = {'261':{'class_type':'SelfLiftAvatarH3Sampler','inputs':{'seed':95207}}}
+        with patch.object(seeds.secrets,'randbits',return_value=42) as draw:
+            self.assertEqual(seeds.apply_seed_overrides(copy.deepcopy(graph),saved,backend='runninghub'),{'261':3456})
+            draw.assert_not_called()
+            self.assertEqual(seeds.apply_seed_overrides(graph,saved,backend='local'),{'261':42})
+            draw.assert_called_once()
 
     async def test_explicit_reroll_of_existing_stale_take_requests_a_new_seed(self):
         row=self.plan['segments'][1]
@@ -87,6 +157,37 @@ class MVRerollTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved['seed_overrides'],{'261':42})
         self.assertEqual(saved['job'],previous)
         self.assertFalse(saved.get('reroll_pending'))
+
+    async def test_submitted_rh_take_handles_missing_probe_then_corrupt_download_without_resubmission(self):
+        mv = importlib.import_module(controller.__package__ + '.mv_rh')
+        folder = self.directory/'takes'/'existing'
+        folder.mkdir(parents=True)
+        (folder/'submitted_graph.json').write_text('{}', encoding='utf-8')
+        pid = self.plan['id']
+        row = self.plan['segments'][1]
+        row['job'] = {'backend':'runninghub', 'task_id':'12345', 'status':'submitted', 'directory':str(folder)}
+        core.write_plan(self.root, self.plan)
+        client = Mock()
+        client.query.return_value = {'status':'SUCCESS', 'results':[{'nodeId':'7', 'outputType':'mp4', 'url':'fixture'}]}
+        client.download.side_effect = lambda url, path: path.write_bytes(b'damaged mp4')
+        snapshot = {'binding':{'output':'7'}}
+
+        with patch.object(controller.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(FileNotFoundError, 'ffprobe'):
+                await mv.segment(self.root, pid, 1, snapshot, client)
+        job = core.read_plan(self.root, pid)['segments'][1]['job']
+        self.assertEqual((job['status'], job['task_id']), ('submitted', '12345'))
+
+        with patch.object(controller.shutil, 'which', return_value='FFPROBE.EXE'), \
+                patch.object(controller.subprocess, 'run', return_value=Mock(returncode=1, stderr='moov atom not found')):
+            with self.assertRaises(controller.InvalidMediaError):
+                await mv.segment(self.root, pid, 1, snapshot, client)
+        job = core.read_plan(self.root, pid)['segments'][1]['job']
+        self.assertEqual((job['status'], job['provider_status'], job['task_id']), ('failed', 'INVALID_OUTPUT', '12345'))
+        self.assertEqual((await self.invoke('retry', {'index':1})).status, 200)
+        self.assertEqual((folder/'raw.mp4').read_bytes(), b'damaged mp4')
+        self.assertEqual([c.args for c in client.query.call_args_list], [('12345',), ('12345',)])
+        client.create.assert_not_called()
 
     async def test_mv_rh_real_builder_and_download_resume_preserve_new_seed(self):
         mv=importlib.import_module('h3lv_test.mv_rh')
@@ -199,6 +300,38 @@ class RHSeedOverrideTests(unittest.TestCase):
                 payload=submit.call_args.args[1]
                 self.assertEqual(payload['nodeInfoList'][0]['fieldValue'],6789)
                 self.assertEqual(json.loads(payload['workflow'])['270']['inputs'][field],6789)
+
+    def test_old_overrides_with_different_sampler_ids_reroll_once_on_current_graph(self):
+        seeds = importlib.import_module('h3lv_test.segment_seeds')
+        template = {'new':{'class_type':'KSampler', 'inputs':{'seed':9}}}
+        for pending in (False, True):
+            with self.subTest(pending=pending), patch.object(seeds.secrets, 'randbits', return_value=42) as draw:
+                row = {'seed_overrides':{'old':42}, 'reroll_pending':pending}
+                graph = copy.deepcopy(template)
+                self.assertEqual(seeds.apply_seed_overrides(graph, row, backend='runninghub'), {'new':43})
+                self.assertEqual(graph['new']['inputs']['seed'], 43)
+                self.assertNotIn('reroll_pending', row)
+                restored = json.loads(json.dumps(row))
+                self.assertEqual(seeds.apply_seed_overrides(copy.deepcopy(template), restored, backend='runninghub'), {'new':43})
+                draw.assert_called_once()
+
+    def test_matching_legacy_overrides_survive_retry_and_redraw_when_backend_or_sampler_changes(self):
+        seeds = importlib.import_module('h3lv_test.segment_seeds')
+        template = {'1':{'class_type':'SamplerCustom', 'inputs':{'noise_seed':['source', 0]}}}
+        row = {'seed_overrides':{'1':17}}
+        with patch.object(seeds.secrets, 'randbits', return_value=17) as draw:
+            graph = copy.deepcopy(template)
+            self.assertEqual(seeds.apply_seed_overrides(graph, row), {'1':17})
+            self.assertEqual(graph['1']['inputs']['noise_seed'], 17)
+            draw.assert_not_called()
+            self.assertEqual(seeds.apply_seed_overrides(copy.deepcopy(template), row, backend='runninghub'), {'1':18})
+            template['1'] = {'class_type':'KSampler', 'inputs':{'seed':17}}
+            self.assertEqual(seeds.apply_seed_overrides(copy.deepcopy(template), row, backend='runninghub'), {'1':19})
+            template['2'] = {'class_type':'KSamplerAdvanced', 'inputs':{'noise_seed':12}}
+            chosen = seeds.apply_seed_overrides(copy.deepcopy(template), row, backend='runninghub')
+            self.assertEqual(chosen, {'1':18, '2':17})
+            self.assertEqual(seeds.apply_seed_overrides(copy.deepcopy(template), row, backend='runninghub'), chosen)
+            self.assertEqual(draw.call_count, 4)
 
     def test_rng_collision_changes_seed_once_and_retry_reuses_it(self):
         seeds=importlib.import_module('h3lv_test.segment_seeds')

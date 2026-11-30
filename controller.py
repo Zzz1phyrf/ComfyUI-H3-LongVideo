@@ -14,9 +14,10 @@ import uuid
 from .core import (LOCK, REFERENCE_MIRROR_ROOT, archive_take, audio_file, fingerprint, inside,
                    output_preview, project_path, read_plan, reference_directory,
                    request_regeneration, segment_fingerprint, write_plan)
-from .diagnostics import logged, record_error, record_history_error
+from .diagnostics import error_text, logged, record_error, record_history_error
 from .workflow_errors import validation_failure, execution_failure, failure_report
-from .segment_seeds import apply_seed_overrides
+from .segment_seeds import SEED_FIELDS, apply_seed_overrides
+from .audio_preparation import require_mv_audio_mode
 
 TASKS = {}
 SEGMENT_NODE_TYPES = {"H3LVUnified"}
@@ -129,25 +130,44 @@ def normalize_output_contract(snapshot):
     return snapshot
 
 
+def display_input(kind, name):
+    return (name in ("video-preview", "audioUI", "selflift_tiling_plan", "selflift_seam_diag")
+            or kind == "Power Lora Loader (rgthree)" and name in ("PowerLoraLoaderHeaderWidget", "➕ Add Lora"))
+
+
+def upstream_generation_graph(source, video, loader=None):
+    prompt = {}
+    pending = [video]
+    while pending:
+        key = pending.pop()
+        if key in prompt or key not in source:
+            continue
+        node = source[key]
+        kind = node.get("class_type")
+        inputs = {name:value for name,value in node.get("inputs", {}).items()
+                  if not display_input(kind, name)}
+        if kind in SEED_FIELDS or kind == "RandomNoise":
+            inputs.pop("seed", None)
+            inputs.pop("noise_seed", None)
+        if key == loader:
+            for field in ("project_id", "segment_index", "backend", "rh_workflow_id", "rh_region", "rh_instance_type"):
+                inputs.pop(field, None)
+        prompt[key] = {"class_type": kind, "inputs": inputs}
+        pending.extend(str(value[0]) for value in inputs.values()
+                       if isinstance(value, (list, tuple)) and len(value) == 2
+                       and isinstance(value[0], (str, int)) and type(value[1]) is int)
+    return prompt
+
+
 def generation_graph_fingerprint(snapshot):
     """Fingerprint the frozen generation graph without per-segment loader state."""
     if snapshot.get("backend") == "runninghub":
         from .mv_rh import graph_fingerprint
         return graph_fingerprint(snapshot)
-    prompt = copy.deepcopy(snapshot.get("prompt", {}))
-    # ComfyUI adds this display-only widget after the first native preview.
-    # It is not a SaveVideo backend input and must not invalidate completed takes.
-    for node in prompt.values():
-        if node.get("class_type") == "SaveVideo":
-            node.get("inputs", {}).pop("video-preview", None)
+    source = snapshot.get("prompt", {})
     loader = str(snapshot.get("loader_id", ""))
     video = str(snapshot.get("video_id", ""))
-    loader_inputs = prompt.get(loader, {}).get("inputs", {})
-    loader_inputs.pop("project_id", None)
-    loader_inputs.pop("segment_index", None)
-    # RH-only controls have no effect on a local take or its legacy cache key.
-    for name in ("backend", "rh_workflow_id", "rh_region", "rh_instance_type"):
-        loader_inputs.pop(name, None)
+    prompt = upstream_generation_graph(source, video, loader)
     video_inputs = prompt.get(video, {}).get("inputs", {})
     if prompt.get(video, {}).get("class_type") == "SaveVideo":
         rate_node, rate_key = video_rate_input(prompt, video)
@@ -160,8 +180,7 @@ def generation_graph_fingerprint(snapshot):
         video_inputs[rate_key] = 24.0
     encoded = json.dumps(prompt, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode()
-    if sum(node.get("class_type") in VIDEO_NODE_TYPES for node in prompt.values()) > 1:
-        encoded += b"\0" + video.encode()
+    encoded += b"\0" + video.encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -371,6 +390,13 @@ def validate_generation_materials(plan, directory, indices=None):
             "“本段自定义”并上传图片后再开始生成。")
 
 
+def restore_unsubmitted_take(row):
+    previous = row.get("replacement_previous_job")
+    if previous and not row.get("job"):
+        row["job"] = row.pop("replacement_previous_job")
+        row["needs_regeneration"] = True
+
+
 async def execute_project(root, project_id, server):
     import execution
     import folder_paths
@@ -430,6 +456,14 @@ async def execute_project(root, project_id, server):
                 valid = await execution.validate_prompt(prompt_id, prompt, [snapshot["video_id"]])
                 if not valid[0]:
                     raise validation_failure(valid, prompt)
+                plan = read_plan(root, project_id)
+                row = plan["segments"][index]
+                halted = halt_status(plan)
+                if halted:
+                    restore_unsubmitted_take(row)
+                    plan["run_status"] = halted
+                    write_plan(root, plan)
+                    return
                 # Save intent before enqueue; uncertain interrupted jobs are never blindly resubmitted.
                 row["job"] = job = {"prompt_id": prompt_id, "status": "queued", "created": time.time(), 'seeds':seeds}
                 write_plan(root, plan)
@@ -469,6 +503,7 @@ async def execute_project(root, project_id, server):
                     video, final_prompt = await mv_rh.segment(root, project_id, index, snapshot, remote_client)
                     if video is None:
                         plan = read_plan(root, project_id)
+                        restore_unsubmitted_take(plan["segments"][index])
                         plan["run_status"] = halt_status(plan) or "paused"
                         write_plan(root, plan)
                         return
@@ -489,7 +524,7 @@ async def execute_project(root, project_id, server):
                 plan = read_plan(root, project_id)
                 row = plan["segments"][index]
                 if not remote:
-                    row["job"].update(status="failed", error=str(exc))
+                    row["job"].update(status="failed", error=error_text(exc))
                 # Unknown or still-running cloud tasks retain their IDs and old
                 # accepted take; only a definite failed replacement is restored.
                 previous_job = (row.pop("replacement_previous_job", None)
@@ -539,6 +574,8 @@ async def execute_project(root, project_id, server):
     except Exception as exc:
         record_error(stage, exc, project_id=project_id, segment_index=index, prompt_id=prompt_id)
         plan = read_plan(root, project_id)
+        if index is not None:
+            restore_unsubmitted_take(plan["segments"][index])
         from .mv_rh import pending
         if not any(pending(row.get("job")) for row in plan["segments"]):
             plan.pop("run_only_segment", None)
@@ -546,11 +583,28 @@ async def execute_project(root, project_id, server):
         from .diagnostics import record_event
         record_event(stage, json.dumps(diagnostic, ensure_ascii=False), project_id=project_id,
                      segment_index=index, prompt_id=prompt_id)
-        plan.update(run_status="failed", error=str(exc), error_info=diagnostic)
+        plan.update(run_status="failed", error=error_text(exc), error_info=diagnostic)
         write_plan(root, plan)
         report(root, project_id, 'failed', index)
     finally:
         TASKS.pop(project_id, None)
+
+
+def read_idle_plan(root, pid):
+    """A persisted MV merge without a live owner was interrupted by a restart."""
+    with LOCK:
+        plan = read_plan(root, pid)
+        if plan.get("run_status") == "merging" and pid not in TASKS:
+            plan["run_status"] = "paused"
+            write_plan(root, plan)
+        return plan
+
+
+def check_audio_processing(plan, prompt):
+    loaders = [n for n in prompt.values() if n.get("class_type") == "H3LVUnified"]
+    if len(loaders) == 1:
+        mode = loaders[0].get("inputs", {}).get("audio_processing", "提取人声")
+        require_mv_audio_mode(plan, mode)
 
 
 @logged("generation_start")
@@ -565,7 +619,8 @@ def start(root, project_id, payload, server):
     with LOCK:
         if project_id in TASKS:
             raise ValueError("该项目已经在生成中。")
-        plan = read_plan(root, project_id)
+        plan = read_idle_plan(root, project_id)
+        check_audio_processing(plan, payload.get("prompt", {}))
         from .nodes import require_mv_mode
         require_mv_mode(plan.get("mode"))
         mv_rh.require_settled(plan)
@@ -603,11 +658,7 @@ def start(root, project_id, payload, server):
                 previous_fingerprint = generation_graph_fingerprint(previous_snapshot)
                 current_fingerprint = generation_graph_fingerprint(current_snapshot)
                 current_snapshot["generation_graph_fingerprint"] = current_fingerprint
-                if only_segment is None and current_fingerprint != previous_fingerprint:
-                    for row in plan["segments"]:
-                        request_regeneration(row, "生成工作流参数已修改")
-                    if plan.get("final_video"):
-                        plan["final_stale"] = True
+                if current_fingerprint != previous_fingerprint:
                     replace_snapshot = True
         if only_segment is None:
             generation_indices = [index for index, row in enumerate(plan["segments"])
@@ -615,7 +666,15 @@ def start(root, project_id, payload, server):
                                   or row.get("needs_regeneration")]
         else:
             generation_indices = [only_segment]
+        if (not generation_indices and plan.get("final_video") and not plan.get("final_stale")
+                and Path(plan["final_video"]).is_file()):
+            return
         validate_generation_materials(plan, directory, generation_indices)
+        queued = any(row.get("job", {}).get("status") == "queued" for row in plan["segments"])
+        if current_snapshot is not None and generation_indices and not queued:
+            replace_snapshot = True
+        if queued:
+            replace_snapshot = False
         if not any(row.get("job") for row in plan["segments"]) or replace_snapshot:
             if current_snapshot is None:
                 prompt = copy.deepcopy(payload.get("prompt", {}))
@@ -656,11 +715,30 @@ def start(root, project_id, payload, server):
         TASKS[project_id] = asyncio.create_task(execute_project(root, project_id, server))
 
 
+class InvalidMediaError(RuntimeError):
+    """ffprobe could read the downloaded file but could not parse its container."""
+
+
+class MissingMediaTool(FileNotFoundError):
+    def __init__(self, tool):
+        super().__init__(f"未找到 {tool}，请配置已有 FFmpeg 到 PATH。")
+
+
 def command(args, timeout=1800):
-    result = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout,
-        creationflags=subprocess.CREATE_NO_WINDOW if __import__("os").name=="nt" else 0)
+    tool = Path(args[0]).stem.lower()
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if __import__("os").name=="nt" else 0)
+    except FileNotFoundError as exc:
+        if tool in {"ffmpeg", "ffprobe"}:
+            raise MissingMediaTool(tool) from exc
+        raise
     if result.returncode:
-        raise RuntimeError("视频合并工具失败："+result.stderr[-2000:])
+        detail = result.stderr[-2000:]
+        if tool == "ffprobe" and any(text in detail.lower() for text in
+                ("invalid data", "moov atom not found", "invalid atom", "error reading header", "end of file")):
+            raise InvalidMediaError("视频容器损坏，无法读取原片：" + detail)
+        raise RuntimeError("视频合并工具失败："+detail)
     return result.stdout
 
 
@@ -725,7 +803,7 @@ def reveal_file(path):
 def probe_video(path):
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        raise ValueError("未找到 ffprobe，请配置现有 FFmpeg 到 PATH。插件不会自动安装。")
+        raise MissingMediaTool("ffprobe")
     data = json.loads(command([ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,nb_read_frames,r_frame_rate,avg_frame_rate,duration", "-of", "json", str(path)]))
     if not data.get("streams"):

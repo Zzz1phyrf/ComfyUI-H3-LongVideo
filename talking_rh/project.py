@@ -13,10 +13,22 @@ from PIL import Image
 import soundfile as sf
 from . import overlap, continuity
 
+import threading
+import weakref
+
 from ..core import LOCK, audio_file, envelope, inside, project_path, read_plan, write_plan
 
 CONTEXT = 39
 PREFIX_TOKENS = 12
+
+
+_PROJECT_LOCKS = weakref.WeakValueDictionary()
+
+
+def operation_lock(pid):
+    """Serialize edits to one project independently of media work on other projects."""
+    with LOCK:
+        return _PROJECT_LOCKS.setdefault(pid, threading.RLock())
 
 
 def digest(path):
@@ -365,7 +377,7 @@ def verify_final(root,pid,path,expected=None):
 def request_regeneration(root,pid,index):
     from .runner import claim
     directory=project_path(root,pid)
-    with LOCK,claim(directory):
+    with operation_lock(pid),claim(directory):
         plan=read_plan(root,pid)
         if plan.get('regeneration'):raise ValueError('已有待完成的重做，请先继续或恢复重做前结果。')
         if not plan.get('approved') or plan.get('approved_fingerprint')!=fingerprint(plan):
@@ -408,7 +420,7 @@ def finish_regeneration(plan,outcome='completed'):
 def restore_regeneration(root,pid):
     from .runner import claim
     directory=project_path(root,pid)
-    with LOCK,claim(directory):
+    with operation_lock(pid),claim(directory):
         plan=read_plan(root,pid);previous=plan.get('regeneration')
         if not previous:raise ValueError('没有待恢复的重做记录。')
         if previous['fingerprint']!=fingerprint(plan):raise ValueError('项目配置已变化，不能恢复不匹配的旧结果。')

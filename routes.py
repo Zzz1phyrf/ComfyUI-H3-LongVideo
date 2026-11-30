@@ -8,15 +8,16 @@ import shutil
 
 from . import controller
 from . import director_rules
-from .diagnostics import download_log, download_report, record_error, record_event
+from .diagnostics import error_text, download_log, download_report, record_error, record_event
 from .workflow_errors import failure_report
 from .core import (LOCK, REFERENCE_MIRROR_ROOT, UNSET, archive_take, audio_file, edit_plan, fingerprint, inside, preview_bounds,
-                   output_preview, project_path, read_plan, read_project_transcript,
+                   output_preview, project_name, project_path, read_project_transcript,
                    preview_segment_brief, reference_directory, remove_reference,
                    request_regeneration, segmentation,
                    state_file, store_reference, write_plan)
+from .controller import read_idle_plan as read_plan
 from .nodes import data_root, final_root, rules_path
-from .storage import comfy_output, final_file, project_plans
+from .storage import comfy_output, final_file, project_plans, validate_write_request
 from .mv_rh import pending, require_settled
 
 RANGE_HEADER = re.compile(r"\s*bytes=(\d*)-(\d*)\s*")
@@ -81,7 +82,7 @@ def project_storage_entry(root, project_id, finals, mirrors, active=False):
         if candidate.is_file() and candidate not in final_files:
             final_files.append(candidate)
     return {
-        "id": plan["id"], "created": plan["created"], "duration": plan["duration"],
+        "id": plan["id"], "name": plan.get("name", ""), "created": plan["created"], "duration": plan["duration"],
         "count": len(plan["segments"]), "status": plan["run_status"],
         "mode": plan.get("mode", "singing"), "active": bool(active) or any(pending(row.get("job")) for row in plan["segments"]),
         "project_bytes": path_bytes(directory) + path_bytes(mirror),
@@ -137,15 +138,16 @@ def register_routes():
     def endpoint(fn):
         async def wrapped(request):
             try:
+                validate_write_request(request, multipart=fn.__name__ == "upload_reference")
                 return await fn(request)
             except Exception as exc:
                 record_error("api_route", exc, source=fn.__name__,
                              project_id=request.match_info.get("project_id"))
-                if isinstance(exc, FileNotFoundError):
+                if isinstance(exc, FileNotFoundError) and not isinstance(exc, controller.MissingMediaTool):
                     return web.json_response({"error": "项目文件不完整或已被移动，请重新运行音频分析。"}, status=400)
-                status = 400 if isinstance(exc, (ValueError, KeyError, IndexError)) else 500
-                stage = 'video_assembly' if fn.__name__ == 'assemble' else 'api_route'
-                return web.json_response({"error": str(exc), "error_info": failure_report(exc, stage)}, status=status)
+                status = 400 if isinstance(exc, (ValueError, KeyError, IndexError, controller.MissingMediaTool)) else 500
+                stage = 'video_assembly' if fn.__name__ == 'assemble_only' else 'api_route'
+                return web.json_response({"error": error_text(exc), "error_info": failure_report(exc, stage)}, status=status)
         return wrapped
 
     @routes.get('/h3lv/logs/errors')
@@ -200,13 +202,7 @@ def register_routes():
     @routes.post('/h3lv/rh/settings')
     @endpoint
     async def rh_save_settings(request):
-        from urllib.parse import urlsplit
         from .rh_credentials import save_settings
-        origin = request.headers.get('Origin')
-        if origin and urlsplit(origin).netloc != request.host:
-            raise ValueError('请从当前ComfyUI页面保存RH设置。')
-        if request.content_type != 'application/json':
-            raise ValueError('RH设置须使用JSON请求。')
         payload = await request.json()
         if not isinstance(payload, dict) or set(payload) - {'base_url', 'api_key', 'clear'}:
             raise ValueError('RH设置格式无效。')
@@ -291,12 +287,27 @@ def register_routes():
         for file in project_plans(root):
             try:
                 plan = read_plan(root, file.parent.parent.name)
-                result.append({"id": plan["id"], "created": plan["created"], "duration": plan["duration"],
+                result.append({"id": plan["id"], "name": plan.get("name", ""), "created": plan["created"], "duration": plan["duration"],
                                "count": len(plan["segments"]), "status": plan["run_status"],
                                "mode": plan.get("mode", "singing")})
             except (ValueError, OSError):
                 continue
         return web.json_response(sorted(result, key=lambda p: p["created"], reverse=True))
+
+    @routes.post("/h3lv/project/{project_id}/rename")
+    @endpoint
+    async def rename(request):
+        pid = request.match_info["project_id"]
+        payload = await request.json()
+        name = project_name(payload.get("name") if isinstance(payload, dict) else None)
+        with LOCK:
+            if pid in controller.TASKS:
+                raise ValueError("请等待当前任务结束后修改项目名称。")
+            root = data_root()
+            plan = read_plan(root, pid)
+            plan["name"] = name
+            write_plan(root, plan)
+        return web.json_response({"id": pid, "name": name})
 
     @routes.get("/h3lv/projects/manage")
     @endpoint
@@ -410,9 +421,7 @@ def register_routes():
             plan = edit_plan(plan, payload["segments"], project_path(root, pid),
                              payload.get("reference_default_count", UNSET), payload.get("materials", UNSET),
                              split_time=payload.get("split_time", UNSET),
-                             remove_cut=payload.get("remove_cut", UNSET))
-            for row in plan["segments"]:
-                row["text"] = " / ".join(s["text"] for s in transcript["segments"] if row["start"] <= (s["start"]+s["end"])/2 < row["end"])
+                             remove_cut=payload.get("remove_cut", UNSET), transcript=transcript)
             write_plan(root, plan)
         return web.json_response(plan)
 
@@ -556,9 +565,27 @@ def register_routes():
                 raise ValueError("分段编号无效。")
             job = plan["segments"][index].get("job") or {}
             task_id = str(payload.get("task_id") or "").strip()
-            if job.get("backend") != "runninghub" or job.get("status") != "creating_unknown" or not task_id.isdigit():
+            if job.get("backend") != "runninghub" or job.get("status") != "creating_unknown" or job.get("task_id"):
+                raise ValueError("当前段没有待核实的 RH 建单记录。")
+            if payload.get("confirmed_no_task") is True:
+                if "expected_created" not in payload or payload["expected_created"] != job.get("created"):
+                    raise ValueError("建单记录已更新，请刷新后重新核实。")
+                job.update(status="failed", provider_status="NOT_CREATED", error="已人工核实 RH 无此任务，可重试本段。")
+                plan.update(run_status="failed", error=job["error"])
+                plan.pop("error_info", None)
+                row = plan["segments"][index]
+                if row.get("replacement_previous_job"):
+                    row.setdefault("failed_attempts", []).append(job)
+                    row["job"] = row.pop("replacement_previous_job")
+                    row["needs_regeneration"] = True
+                    plan.update(run_status="paused", error="")
+                write_plan(root, plan)
+                return web.json_response({"cleared": True})
+            if not task_id.isdigit():
                 raise ValueError("仅创建结果未知的RH段可绑定有效任务ID。")
             job.update(task_id=task_id, status="submitted")
+            plan.update(run_status="paused", error="")
+            plan.pop("error_info", None)
             write_plan(root, plan)
         return web.json_response({"recovered": True, "task_id": task_id})
 
@@ -587,7 +614,12 @@ def register_routes():
             if pid in controller.TASKS:
                 raise ValueError("请等待当前任务停止。")
             plan = read_plan(root, pid)
-            row = plan["segments"][int(payload["index"])]
+            if "audio_processing" in payload:
+                controller.require_mv_audio_mode(plan, payload["audio_processing"])
+            index = int(payload["index"])
+            if not 0 <= index < len(plan["segments"]):
+                raise ValueError("分段编号无效。")
+            row = plan["segments"][index]
             if row.get("job", {}).get("prompt_id") in controller.queued_ids(server):
                 raise ValueError("该段仍在队列中，不能重复提交。")
             reroll = row.get('job', {}).get('status') == 'completed' and (payload.get('reroll') is True or not row.get('needs_regeneration'))
@@ -608,7 +640,11 @@ def register_routes():
             if pid in controller.TASKS:
                 raise ValueError("请等待当前任务停止。")
             plan = read_plan(root, pid)
-            row = plan["segments"][int(payload["index"])]
+            controller.check_audio_processing(plan, payload.get("prompt", {}))
+            index = int(payload["index"])
+            if not 0 <= index < len(plan["segments"]):
+                raise ValueError("分段编号无效。")
+            row = plan["segments"][index]
             if row.get("job", {}).get("prompt_id") in controller.queued_ids(server):
                 raise ValueError("该段仍在队列中，不能重复提交。")
             reroll = row.get('job', {}).get('status') == 'completed'
@@ -633,7 +669,10 @@ def register_routes():
                 raise ValueError("请等待当前任务停止。")
             plan = read_plan(root, pid)
             require_settled(plan)
-            row = plan["segments"][int(payload["index"])]
+            index = int(payload["index"])
+            if not 0 <= index < len(plan["segments"]):
+                raise ValueError("分段编号无效。")
+            row = plan["segments"][index]
             takes = row.setdefault("takes", [])
             if not takes:
                 raise ValueError("该段没有可恢复的旧版本。")
@@ -643,8 +682,13 @@ def register_routes():
                 archive_take(row, current)
             row["job"] = copy.deepcopy(previous)
             row.pop('reroll_pending', None)
-            if previous.get('seeds'): row['seed_overrides'] = copy.deepcopy(previous['seeds'])
-            else: row.pop('seed_overrides', None)
+            row.pop('seed_override_context', None)
+            if previous.get('seeds'):
+                row['seed_overrides'] = copy.deepcopy(previous['seeds'])
+                if previous.get('backend') or previous.get('prompt_id'):
+                    row['seed_override_context'] = {'backend': previous.get('backend', 'local')}
+            else:
+                row.pop('seed_overrides', None)
             row.pop("needs_regeneration", None)
             row.pop("regeneration_reason", None)
             row.pop("replacement_previous_job", None)
@@ -657,6 +701,37 @@ def register_routes():
     async def assemble_only(request):
         from .progress import report
         root, pid = data_root(), request.match_info["project_id"]
+        async def merge():
+            try:
+                report(root, pid, 'merge')
+                final = await asyncio.to_thread(controller.assemble, root, pid)
+                with LOCK:
+                    plan = read_plan(root, pid)
+                    previous_final = plan.get("final_video")
+                    if previous_final and previous_final != final:
+                        versions = plan.setdefault("final_versions", [])
+                        if previous_final not in versions:
+                            versions.append(previous_final)
+                    plan.update(run_status="completed", final_video=final, final_stale=False, error="")
+                    write_plan(root, plan)
+                report(root, pid, 'completed')
+                plan = read_plan(root, pid)
+                preview = output_preview(comfy_output(root), final)
+                plan["final_preview"] = preview
+                if preview and callable(getattr(server, "send_sync", None)):
+                    server.send_sync("h3lv-final", {"project_id": pid, "preview": preview,
+                                                   "video_id": plan.get("video_output_id")})
+                return web.json_response(plan)
+            except Exception as exc:
+                with LOCK:
+                    plan = read_plan(root, pid)
+                    plan.update(run_status="failed", error=error_text(exc))
+                    write_plan(root, plan)
+                report(root, pid, 'failed')
+                raise
+            finally:
+                controller.TASKS.pop(pid, None)
+
         with LOCK:
             if pid in controller.TASKS:
                 raise ValueError("仍有生成任务运行中。")
@@ -668,33 +743,9 @@ def register_routes():
                 raise ValueError("仍有片段需要生成，暂不能只合成。")
             plan["run_status"] = "merging"
             write_plan(root, plan)
-        report(root, pid, 'merge')
-        try:
-            final = await asyncio.to_thread(controller.assemble, root, pid)
-            with LOCK:
-                plan = read_plan(root, pid)
-                previous_final = plan.get("final_video")
-                if previous_final and previous_final != final:
-                    versions = plan.setdefault("final_versions", [])
-                    if previous_final not in versions:
-                        versions.append(previous_final)
-                plan.update(run_status="completed", final_video=final, final_stale=False, error="")
-                write_plan(root, plan)
-            report(root, pid, 'completed')
-            plan = read_plan(root, pid)
-            preview = output_preview(comfy_output(data_root()), final)
-            plan["final_preview"] = preview
-            if preview and callable(getattr(server, "send_sync", None)):
-                server.send_sync("h3lv-final", {"project_id": pid, "preview": preview,
-                                               "video_id": plan.get("video_output_id")})
-            return web.json_response(plan)
-        except Exception as exc:
-            with LOCK:
-                plan = read_plan(root, pid)
-                plan.update(run_status="failed", error=str(exc))
-                write_plan(root, plan)
-            report(root, pid, 'failed')
-            raise
+            task = asyncio.create_task(merge())
+            controller.TASKS[pid] = task
+        return await asyncio.shield(task)
 
     @routes.get("/h3lv/project/{project_id}/final")
     @endpoint

@@ -110,7 +110,7 @@ def update_cuts(root,pid,seconds):
     from . import project,prompts
     from .runner import claim
     directory=project_path(root,pid)
-    with project.LOCK,claim(directory):
+    with project.operation_lock(pid),claim(directory):
         plan=read_plan(root,pid)
         if plan.get('regeneration'):raise ValueError('请先完成当前重做或取消重做，再修改切点。')
         project.require_settled(plan['segments']);project.verify_assets(root,plan)
@@ -201,6 +201,13 @@ def decode(path,width,height):
 
 def resolve(root,plan,decode_frames=decode):
     from .project import digest,output_size
+    from .runner import change
+    def save_seams(latest):
+        latest['overlap_seams'] = plan['overlap_seams']
+        if 'overlap_cuts' in plan:
+            latest['overlap_cuts'] = plan['overlap_cuts']
+        else:
+            latest.pop('overlap_cuts', None)
     verify_clock(plan);directory=project_path(root,plan['id'])
     rows=plan['segments'];seams=copy.deepcopy(plan.get('overlap_seams',{}));decoded={}
     width,height=output_size(plan['config'])
@@ -211,8 +218,7 @@ def resolve(root,plan,decode_frames=decode):
     if flat.enabled(plan):
         plan['overlap_seams']={}
         plan['overlap_cuts']=[r['start_sample']//1000 for r in rows]+[math.ceil(plan['samples']/1000)]
-        write_plan(root,plan)
-        return plan
+        return change(root,plan['id'],save_seams)
     provisional=[0]+[r['start_sample']//1000 for r in rows[1:]]+[math.ceil(plan['samples']/1000)]
     for i in range(1,len(rows)):
         left,right=rows[i-1:i+1]
@@ -242,8 +248,7 @@ def resolve(root,plan,decode_frames=decode):
         if any(a>=b for a,b in zip(cuts,cuts[1:])):raise ValueError('接缝次序无效，未合并。')
         plan['overlap_cuts']=cuts
     else:plan.pop('overlap_cuts',None)
-    write_plan(root,plan)
-    return plan
+    return change(root,plan['id'],save_seams)
 
 
 def interval(plan,index):
@@ -313,7 +318,9 @@ def assemble(root,pid):
              '-af',f'apad,atrim=end_sample={total*1000}','-c:a','aac','-b:a','320k','-movflags','+faststart',str(temporary)])
         if int(controller.probe_video(temporary)['nb_read_frames'])!=total:raise ValueError('合并帧数与完整音频时钟不符。')
         temporary.replace(target)
-        plan=read_plan(root,pid);plan['final_sha256']=digest(target);write_plan(root,plan)
+        from .runner import change
+        checksum = digest(target)
+        change(root,pid,lambda saved:saved.update(final_sha256=checksum))
         return str(target)
     finally:
         temporary.unlink(missing_ok=True)

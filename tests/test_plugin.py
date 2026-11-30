@@ -643,6 +643,27 @@ class CoreTests(unittest.TestCase):
             self.assertNotIn("构图范围：", row["prompt"])
             self.assertLess(len(row["prompt"]), 700)
 
+    def test_cut_edit_refreshes_only_trusted_lyrics_before_decorating(self):
+        plan=sample_plan()
+        updates=[{'end':row['end'],'prompt':row['prompt']} for row in plan['segments']]
+        updates[0]['end']=9
+        transcript={'segments':[{'start':1,'end':2,'text':'first'},
+                                {'start':2,'end':3,'text':'fabricated','suspicious':True},
+                                {'start':9,'end':10,'text':'second'}]}
+        seen=[]
+        decorate=core.decorate
+        def capture(plan,**kwargs):
+            seen.append([row['text'] for row in plan['segments']])
+            return decorate(plan,**kwargs)
+        with patch.object(core,'decorate',side_effect=capture):
+            core.edit_plan(plan,updates,transcript=transcript)
+        self.assertEqual(seen,[['first','second','']])
+
+    def test_ffprobe_command_decodes_utf8_and_replaces_invalid_bytes(self):
+        sample = "中文路径".encode("utf-8") + bytes([255])
+        script = "import sys;sys.stdout.buffer.write(" + repr(sample) + ")"
+        self.assertEqual(controller.command([sys.executable,"-c",script]), "中文路径\ufffd")
+
     def test_edit_invalidates_approval_and_duration_prompt(self):
         p = sample_plan()
         p["approved"] = True
@@ -805,7 +826,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(snapshot["prompt"]["136"]["inputs"]["positive"], ["231", 2])
             controller.TASKS.pop(plan["id"], None)
 
-    def test_resolution_change_regenerates_completed_segments_without_reanalysis(self):
+    def test_resolution_change_preserves_completed_segments_and_updates_pending_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = sample_plan()
             plan["approved"] = True
@@ -817,6 +838,7 @@ class CoreTests(unittest.TestCase):
                 video.write_bytes(b"old")
                 row["job"] = {"status": "completed", "video": str(video),
                               "prompt_id": f"old-{index}"}
+            plan["segments"][1]["needs_regeneration"] = True
             core.write_plan(directory, plan)
 
             def generation_prompt(megapixels):
@@ -846,8 +868,7 @@ class CoreTests(unittest.TestCase):
                 with patch.object(controller.asyncio, "create_task", side_effect=capture_task):
                     controller.start(directory, plan["id"], payload, MagicMock())
                 saved = core.read_plan(directory, plan["id"])
-                self.assertTrue(all(row.get("needs_regeneration")
-                                    for row in saved["segments"]))
+                self.assertEqual(saved["segments"], plan["segments"])
                 self.assertEqual(
                     json.loads(snapshot_path.read_text(encoding="utf-8"))["prompt"]["2"]["inputs"]["megapixels"],
                     .6)
@@ -856,7 +877,7 @@ class CoreTests(unittest.TestCase):
             finally:
                 controller.TASKS.pop(plan["id"], None)
 
-    def test_prompt_rule_change_regenerates_completed_segments_without_reanalysis(self):
+    def test_prompt_rule_change_preserves_completed_segments_and_updates_pending_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = sample_plan()
             plan["approved"] = True
@@ -864,6 +885,7 @@ class CoreTests(unittest.TestCase):
             for index, row in enumerate(plan["segments"]):
                 row["job"] = {"status": "completed", "video": f"old_{index}.mp4",
                               "prompt_id": f"old-{index}"}
+            plan["segments"][1]["needs_regeneration"] = True
             core.write_plan(directory, plan)
             project = core.project_path(directory, plan["id"])
 
@@ -895,8 +917,7 @@ class CoreTests(unittest.TestCase):
                         "prompt": generation_prompt("new prompt rule"),
                     }, MagicMock())
                 saved = core.read_plan(directory, plan["id"])
-                self.assertTrue(all(row.get("needs_regeneration")
-                                    for row in saved["segments"]))
+                self.assertEqual(saved["segments"], plan["segments"])
                 self.assertEqual(
                     json.loads(snapshot_path.read_text(encoding="utf-8"))["prompt"]["2"]["inputs"]["rule"],
                     "new prompt rule")

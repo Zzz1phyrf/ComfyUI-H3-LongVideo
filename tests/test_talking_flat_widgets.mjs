@@ -6,7 +6,7 @@ import test from 'node:test';
 function runtime() {
   let extension;
   const source=fs.readFileSync(new URL('../web/talking_rh.js',import.meta.url),'utf8').replace(/^import[^\n]*\n/gm,'');
-  vm.runInNewContext(source,{app:{registerExtension:value=>extension=value},api:{},
+  vm.runInNewContext(source,{app:{graph:{setDirtyCanvas(){}},registerExtension:value=>extension=value},api:{},
     syncHiddenWidgetConnections:()=>{},alignProjectNode:()=>{},setTalkingStatus:()=>{}});
   return extension;
 }
@@ -25,10 +25,18 @@ test('new public nodes fix the hidden strategy to first-last anchoring for both 
     const strategy=node.widgets.find(w=>w.name==='generation_strategy');
     assert.equal(strategy.value,'原图首尾锚定');assert.equal(strategy.hidden,true);
     assert.equal(strategy.computeSize()[1],-4);
+    const audio=node.widgets.find(w=>w.name==='audio_processing');
+    assert.deepEqual(Array.from(audio.options.values),['直接使用']);
     const saved={};node.onSerialize(saved);assert.equal(saved.widgets_values[7],'原图首尾锚定');
+    audio.value='提取人声';
+    node.onConfigure({widgets_values:['本地','','海外版','plus','','old','提取人声','原图首尾锚定']});
+    assert.match(audio.label,/请改为直接使用/);
+    audio.value='直接使用';audio.callback(audio.value);
+    assert.equal(audio.label,'音频处理（首尾锚定使用原声）');
     // Loading a historical graph restores its saved value, but no selector.
     strategy.value='原有续接';node.onConfigure({widgets_values:['本地','','海外版','plus','','old','直接使用','原有续接']});
     assert.equal(strategy.value,'原有续接');assert.equal(strategy.hidden,true);
+    assert.deepEqual(Array.from(audio.options.values),['直接使用','提取人声']);
   }
 });
 

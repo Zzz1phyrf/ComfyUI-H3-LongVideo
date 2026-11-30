@@ -162,12 +162,16 @@ test('actual panel Run syncs before submission and never submits old project on 
   for(const outcome of ['updated','unchanged','forked','cancelled','failed','missing','detached']) {
     const calls=[];
     const win={frameElement:outcome==='missing'?{}:{__h3talkSyncReference:async()=>{
-      calls.push('sync');if(outcome==='failed')throw new Error('capture failed');
+      calls.push('sync');
+      if(outcome==='forked')win.frameElement=null;
+      if(outcome==='failed')throw new Error('capture failed');
       return {status:outcome,plan:{editing_fingerprint:'verified'}};
     }}};
     const run=Function('window','perform','apply','fail','location','URLSearchParams',
       "let pending=false,dirty=false,promptDirty=false,actionError='',referenceState='',plan={},actionRevision=0;const pid='p',anchored=()=>true;"+
-      runCode+';return syncReferenceForRun;')(win,async(action,body)=>calls.push([action,body]),()=>{},()=>{}, {search:''},URLSearchParams);
+      runCode+';return syncReferenceForRun;')(win,async(action,body)=>calls.push([action,body]),()=>{
+        assert.ok(win.frameElement,'destroyed iframe must not be updated');
+      },()=>{}, {search:''},URLSearchParams);
     await run(true);
     const submitted=calls.filter(x=>Array.isArray(x));
     assert.equal(submitted.length,['updated','unchanged'].includes(outcome)?1:0,outcome);

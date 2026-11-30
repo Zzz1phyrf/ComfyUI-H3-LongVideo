@@ -39,6 +39,45 @@ class ExpansionAPITests(unittest.TestCase):
             audio_section='vocal', audio_role_reason='fixture', cache_dir=str(self.directory/'cache'))
         self.config = {'base_url': 'https://compatible.test/v1', 'api_key': KEY}
 
+    def test_internal_http_boundaries_and_corrupt_profile_recovery(self):
+        with patch.object(expansion,'settings_path',return_value=self.directory/'profile.json'):
+            for broken in (b'{',b'[]',b'{"timeout_seconds":"bogus"}'):
+                expansion.settings_path().write_bytes(broken)
+                self.assertIn('warning',expansion.public_settings())
+                self.assertTrue(expansion.save_settings('http://host.docker.internal:8000/v1',KEY)['configured'])
+            for host in ('127.0.0.1','10.17.8.9','172.31.255.255','192.168.1.2','100.64.0.0','100.127.255.255',
+                         '0.0.0.0','workstation','nas.local','api.internal','[::1]'):
+                url='http://'+host+'/v1'
+                self.assertEqual(expansion.save_settings(url)['base_url'],url)
+            for host in ('8.8.8.8','172.32.0.1','100.128.0.0','api.example.com'):
+                with self.subTest(host=host),self.assertRaises(ValueError):expansion.save_settings('http://'+host)
+
+    def test_parallel_expansion_allows_unrelated_keys_and_deduplicates_the_same_key(self):
+        from concurrent.futures import ThreadPoolExecutor
+        entered={model:threading.Event() for model in ('a','b')}
+        release=threading.Event()
+        def reply(path,payload):
+            entered[payload['model']].set()
+            if not release.wait(20):raise AssertionError('simulated API was never released')
+            return {'choices':[{'message':{'content':fixtures.TEXT}}]}
+        with patch.object(expansion,'public_settings',return_value=self.config), \
+             patch.object(expansion,'call',side_effect=reply) as client, ThreadPoolExecutor(3) as pool:
+            results=[pool.submit(expansion.expand,self.packet,'vision',model,'rule') for model in ('a','b','a')]
+            try:
+                for model in ('a','b'):
+                    self.assertTrue(entered[model].wait(10),f'unrelated request {model} could not start')
+            finally:
+                release.set()
+            self.assertTrue(all(f.result(timeout=10) for f in results))
+            self.assertEqual(client.call_count,2)
+
+    def test_empty_sse_finish_after_stop_preserves_complete_response(self):
+        answer=self.call(self.stream([
+            {'choices':[{'index':0,'delta':{'content':'complete'},'finish_reason':'stop'}]},
+            {'choices':[{'index':0,'delta':{},'finish_reason':''}]}],done=False))
+        self.assertEqual(answer['choices'][0]['finish_reason'],'stop')
+        self.assertEqual(answer['choices'][0]['message']['content'],'complete')
+
     def payload(self, model, host='compatible.test', **options):
         profile = {'base_url': f'https://{host}/v1', **options}
         with patch.object(expansion, 'public_settings', return_value=profile), \

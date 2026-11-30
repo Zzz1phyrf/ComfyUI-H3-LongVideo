@@ -256,7 +256,7 @@ class RegenerationRouteTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules,{'server':server}),patch.object(routes,'root',return_value=self.root),\
              patch.object(runner,'make_client',side_effect=AssertionError('No compute during edit')):
             routes.register()
-            request=types.SimpleNamespace(path='/h3talk/test',match_info={'pid':self.pid,'action':action},json=AsyncMock(return_value=data or {}))
+            request=types.SimpleNamespace(method='POST',headers={},content_type='application/json',path='/h3talk/test',match_info={'pid':self.pid,'action':action},json=AsyncMock(return_value=data or {}))
             response=await handlers['post'](request)
         return response.status,json.loads(response.text)
 

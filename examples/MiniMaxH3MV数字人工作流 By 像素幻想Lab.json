@@ -2607,8 +2607,7 @@
         "",
         "海外版",
         "plus",
-        "提取人声",
-        null
+        "提取人声"
       ],
       "widgets_values_named": {
         "mode": "singing",
@@ -2624,8 +2623,7 @@
         "rh_workflow_id": "",
         "rh_region": "海外版",
         "rh_instance_type": "plus",
-        "audio_processing": "提取人声",
-        "RH API 设置": null
+        "audio_processing": "提取人声"
       },
       "color": "#263b4b",
       "bgcolor": "#1c2b36",

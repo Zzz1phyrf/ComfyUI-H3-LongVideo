@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import {alignProjectNode} from './node_ui.js';
+import {alignProjectNode, projectLabel, renameProject} from './node_ui.js';
 import { materialEditor } from "./materials.js";
 import { createTimeline, pcmWavePeaks, cutRange } from "./timeline.js";
 import { generationOutputs } from "./video_outputs.js";
@@ -53,7 +53,7 @@ function actionButton(parent, label, action, className = "") {
     try { await action(); } catch (error) {
       void reportUiError(error, {source: "h3lv", action: label});
       if (error.diagnostic) {
-        const host = document.querySelector("#h3lv-panel .h3lv-error-card");
+        const host = node.closest(".h3lv-project-manager-shade") ? null : document.querySelector("#h3lv-panel .h3lv-error-card");
         if (host) renderFailure(host, error.diagnostic);
         else await messageDialog({title: "操作失败", message: `${error.message}\n${error.diagnostic.action}`, tone: "error"});
       } else await messageDialog({title: "操作失败", message: error.message || String(error), tone: "error"});
@@ -89,7 +89,10 @@ function confirmDialog({title, message, confirmText = "确认", cancelText = "�
     const confirm = actionButton(buttons, confirmText, () => finish(true), confirmClass);
     const onKeyDown = event => {
       if (event.key === "Escape") finish(false);
-      if (event.key === "Enter") finish(true);
+      if (event.key === "Enter" && !buttons.contains(document.activeElement)) {
+        event.preventDefault();
+        finish(true);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     shade.onclick = event => { if (event.target === shade) finish(false); };
@@ -176,12 +179,13 @@ async function projectManagerDialog(currentId, basePath="/h3lv") {
     remove.disabled = true;
 
     let finished = false;
+    let renamed = false;
     function finish(value) {
       if (finished) return;
       finished = true;
       window.removeEventListener("keydown", onKeyDown);
       shade.remove();
-      resolve(value);
+      resolve(renamed ? {...(value || {deleted:[]}), renamed:true} : value);
     }
     function updateSummary() {
       const chosen = projects.filter(item => selected.has(item.id));
@@ -212,7 +216,11 @@ async function projectManagerDialog(currentId, basePath="/h3lv") {
         const copy = element("div", undefined, row, "h3lv-project-manager-copy");
         const heading = element("div", undefined, copy, "h3lv-project-manager-heading");
         const mode = project.mode === "speaking" ? "口播" : "唱歌";
-        element("strong", `${new Date(project.created*1000).toLocaleString()} · ${mode} · ${project.duration.toFixed(2)}s · ${project.count}段`, heading);
+        element("strong", projectLabel(project, `${new Date(project.created*1000).toLocaleString()} · ${mode} · ${project.duration.toFixed(2)}s · ${project.count}段`), heading);
+        const rename = actionButton(heading, "重命名", async () => {
+          if (await renameProject(project, basePath, request)) { renamed = true; render(); }
+        });
+        rename.disabled = project.active;
         if (project.id === currentId) element("span", "当前", heading, "h3lv-manager-current");
         element("span", project.id.slice(0,8), copy, "h3lv-project-manager-id");
         const state = element("span", project.active ? "正在运行" : projectStatusLabel(project.status), row,
@@ -323,7 +331,8 @@ async function startApprovedSequence(owner, plan) {
         return;
       }
       if (!decision) return;
-      await request(`/h3lv/project/${plan.id}/retry`, {index: failedIndex});
+      const audioMode = payload.prompt[payload.loader_id].inputs.audio_processing;
+      await request(`/h3lv/project/${plan.id}/retry`, {index:failedIndex, ...(audioMode ? {audio_processing:audioMode} : {})});
       payload.replace_snapshot = true;
     }
     await request(`/h3lv/project/${plan.id}/run`, payload);
@@ -595,6 +604,8 @@ function statusText(plan) {
 }
 
 async function openReview(owner) {
+  let dirty = false;
+  let canvas;
   const previous = document.getElementById("h3lv-panel");
   previous?.querySelector("canvas")?.disposeTimeline?.();
   previous?.remove();
@@ -620,18 +631,26 @@ async function openReview(owner) {
       if (!decision) return;
       if (decision !== "secondary") await saveAndApprove();
     }
-    canvas.disposeTimeline?.();
+    canvas?.disposeTimeline?.();
     shade.remove();
   }, "h3lv-close");
   const projectRow = element("div", undefined, header, "h3lv-project-row");
   const selectLabel = element("label", "分析项目", projectRow);
   const select = element("select", undefined, selectLabel);
-  let projects = await request("/h3lv/projects");
+  async function initialError(error) {
+    canvas?.disposeTimeline?.();
+    shade.remove();
+    await messageDialog({title:"项目加载失败", message:error.message || String(error), tone:"error"});
+  }
+  let projects;
+  try { projects = await request("/h3lv/projects"); }
+  catch (error) { if (shade.isConnected) await initialError(error); return; }
+  if (!shade.isConnected) return;
   function populateProjects(preferredId = select.value) {
     select.replaceChildren();
     for (const project of projects) {
       const mode = project.mode === "speaking" ? "口播" : "唱歌";
-      const option = element("option", `${new Date(project.created*1000).toLocaleString()} · ${mode} · ${project.duration.toFixed(2)}s · ${project.count}段 · ${project.id.slice(0,8)}`, select);
+      const option = element("option", projectLabel(project, `${new Date(project.created*1000).toLocaleString()} · ${mode} · ${project.duration.toFixed(2)}s · ${project.count}段 · ${project.id.slice(0,8)}`), select);
       option.value = project.id;
     }
     if (projects.some(project => project.id === preferredId)) select.value = preferredId;
@@ -639,11 +658,14 @@ async function openReview(owner) {
   const widget = owner.widgets?.find(item => item.name === "project_id");
   const preferred = owner.properties?.h3lv_project || widget?.value;
   populateProjects(preferred);
+  actionButton(projectRow, "重命名", async () => {
+    if (await renameProject(projects.find(item => item.id === select.value), "/h3lv", request)) populateProjects();
+  });
   actionButton(projectRow, "管理项目", async () => {
     if (dirty) throw new Error("请先保存当前修改，或关闭面板放弃修改后再管理项目。");
     const currentId = select.value;
     const result = await projectManagerDialog(currentId);
-    if (!result?.deleted?.length) return;
+    if (!result?.deleted?.length && !result?.renamed) return;
     if (result.deleted.includes(currentId)) {
       if (widget) widget.value = "";
       owner.properties = {...owner.properties, h3lv_project:""};
@@ -692,7 +714,7 @@ async function openReview(owner) {
   const overview = element("section", undefined, content, "h3lv-overview");
   element("p", "先看整曲切点和风险，再逐段试听。调整完成后保存并确认；在生成工作流中点击绿色按钮启动完整循环。", overview, "h3lv-help");
   const notice = element("div", "", overview, "h3lv-notice");
-  const canvas = element("canvas", undefined, overview, "h3lv-timeline");
+  canvas = element("canvas", undefined, overview, "h3lv-timeline");
   canvas.tabIndex = 0;
   canvas.setAttribute("role", "img");
   canvas.setAttribute("aria-label", "整首歌原曲和人声波形；内部切点可用鼠标或触控拖动，键盘用户可使用下方结束时间输入框");
@@ -731,7 +753,7 @@ async function openReview(owner) {
   };
   const recovery = element('details', undefined, content, 'h3lv-project-settings');
   element('summary', 'RH 异常任务恢复', recovery);
-  element('p','仅创建结果未知时，核实RH任务列表后绑定已有任务ID。下载失败或已有任务ID时，直接点击顶部“开始 / 继续生成”。',recovery,'h3lv-help');
+  element('p','仅创建结果未知时，核实RH任务列表后绑定已有任务ID；确认云端没有该任务时可清除占位。下载失败或已有任务ID时，直接点击顶部“开始 / 继续生成”。',recovery,'h3lv-help');
   const recoveryNotice=element('p','',recovery,'h3lv-notice');
   const recoveryActions=element('div',undefined,recovery,'h3lv-actions');
   const recoveryIndex=element('select',undefined,recoveryActions);
@@ -745,11 +767,20 @@ async function openReview(owner) {
     await request(endpoint('/rh-recover'),{index,task_id:recoveryId.value});
     recoveryId.value='';await load();
   });
+  const clearUnknown = actionButton(recoveryActions, '已核实 RH 无此任务', async () => {
+    if (dirty || busy(plan)) throw new Error('请先保存修改，并等待当前任务停止。');
+    const row = recoveryRows(plan).find(item => item.index === Number(recoveryIndex.value));
+    if (!row) throw new Error('请选择创建结果未知的分段。');
+    const target = endpoint('/rh-recover');
+    if (!await confirmDialog({title:'确认 RH 没有这次任务？', message:'请先到 RunningHub 任务列表核对。清除后可重新生成本段，重新提交会产生新的计费任务。', confirmText:'已核实，清除占位'})) return;
+    if (target !== endpoint('/rh-recover')) throw new Error('当前项目已切换，请重新核实。');
+    await request(target, {index:row.index, confirmed_no_task:true, expected_created:row.job.created ?? null});
+    await load();
+  });
   let plan = null;
   let analysis = null;
   let rows = [];
   let details = [];
-  let dirty = false;
   let selected = 0;
   const endpoint = (suffix = "") => `/h3lv/project/${encodeURIComponent(select.value)}${suffix}`;
   const state = () => ({plan, analysis, rows, selected});
@@ -1097,11 +1128,12 @@ async function openReview(owner) {
         actionButton(resultControls, "将本段加入重做", async () => {
           if (dirty) throw new Error("请先保存并确认当前修改。");
           if (!plan.approved) throw new Error("请先保存并确认分段方案。");
-          await request(endpoint("/retry"), {index: row.index, reroll:true});
+          const audioMode = owner.widgets?.find(widget => widget.name === "audio_processing")?.value;
+          await request(endpoint("/retry"), {index:row.index, reroll:true, ...(audioMode ? {audio_processing:audioMode} : {})});
           toast('已加入重做','点击顶部“开始 / 继续生成”执行。当前结果保留。');
           await load();
         }, "segment-run");
-        element('p','加入后，点击顶部“开始 / 继续生成”换种子重做。失败重试沿用本次种子，当前结果保留。',resultControls,'h3lv-help');
+        element('p','加入后，点击顶部“开始 / 继续生成”执行。插件自动为本段换新种子，无需手动改画布采样器种子。失败重试沿用本次种子，当前结果保留。',resultControls,'h3lv-help');
       }
       if (row.takes?.length) {
         actionButton(resultControls, `恢复上一版（${row.takes.length}）`, async () => {
@@ -1135,6 +1167,7 @@ async function openReview(owner) {
     recoveryNotice.textContent=unknown.length ? '绑定后，点击顶部“开始 / 继续生成”查询并获取原任务结果。' : '当前没有创建结果未知的RH任务，无需手动绑定。';
     recoverButton.disabled=busy(plan) || dirty || !unknown.length;
     recoverButton.dataset.busy=String(recoverButton.disabled);
+    clearUnknown.disabled=recoverButton.disabled;clearUnknown.dataset.busy=recoverButton.dataset.busy;
     recoveryIndex.disabled=recoverButton.disabled;recoveryId.disabled=recoverButton.disabled;
     if (!plan.materials_version && !plan.segments.some(row => row.job)) {
       plan = await request(endpoint("/edit"), {revision:plan.revision, materials:{refs:[], note:""},
@@ -1156,7 +1189,10 @@ async function openReview(owner) {
       element("p", "上传一次，所有使用默认的分段自动继承；本段自定义的图片保持独立。",
         defaultHeaderText, "h3lv-help");
       defaultEditor = materialEditor(defaultMaterials, {projectId:plan.id, refs:plan.default_refs || [],
-        note:plan.default_material_note || "", changed:() => {markDirty(); rows.forEach(row => row.renderRefs());}});
+        note:plan.default_material_note || "",
+        extraReferences:() => rows.map(row => row.materialControls?.inheritedText()).filter(Boolean).join("\n"),
+        reorder:(before, after) => rows.forEach(row => row.materialControls?.remapInherited(before, after)),
+        changed:() => {markDirty(); rows.forEach(row => row.renderRefs());}});
     } else {
       element("p", "当前沿用画布参考图。启用内置素材后，请上传默认图并核对每段用途。",
         defaultHeaderText, "h3lv-help");
@@ -1290,7 +1326,8 @@ async function openReview(owner) {
         return;
       }
       if (!decision) return;
-      await request(endpoint("/retry"), {index: failedIndex});
+      const audioMode = payload.prompt[payload.loader_id].inputs.audio_processing;
+      await request(endpoint("/retry"), {index:failedIndex, ...(audioMode ? {audio_processing:audioMode} : {})});
       payload.replace_snapshot = true;
     }
     await request(endpoint("/run"), payload);
@@ -1321,7 +1358,9 @@ async function openReview(owner) {
     selected = 0;
     load().catch(error => messageDialog({title: "项目加载失败", message: error.message, tone: "error"}));
   };
-  await load();
+  try { await load(); }
+  catch (error) { if (shade.isConnected) await initialError(error); return; }
+  if (!shade.isConnected) { canvas.disposeTimeline?.(); return; }
   const timer = setInterval(async () => {
     if (!shade.isConnected) { clearInterval(timer); canvas.disposeTimeline?.(); return; }
     if (dirty || !plan || !["running", "pausing", "stopping", "merging"].includes(plan.run_status)) return;

@@ -47,13 +47,17 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     toolbar.removeAttribute('style');toolbar.className='h3lv-header h3talk-host-header';
     const select=toolbar.querySelector('select'),label=toolbar.querySelector('span');
     const close=toolbar.querySelector('.h3talk-close, .h3lv-close') || [...toolbar.querySelectorAll('button')].find(button=>button.textContent==='关闭');
+    const rename=toolbar.querySelector('.project-rename');
     const manage=toolbar.querySelector('.project-manager');
     if(select && close && !toolbar.querySelector('.h3lv-title-row')) {
       const title=doc.createElement('div');title.className='h3lv-title-row';
       const heading=doc.createElement('h2');heading.textContent='MiniMax H3 · Talking Avatar';
       close.className='h3lv-button h3lv-close h3talk-close';title.append(heading,close);
       const project=doc.createElement('div');project.className='h3lv-project-row';
-      select.removeAttribute('style');project.append(label,select);if(manage)project.append(manage);toolbar.replaceChildren(title,project);
+      select.removeAttribute('style');project.append(label,select);
+      if(rename)project.append(rename);
+      if(manage)project.append(manage);
+      toolbar.replaceChildren(title,project);
     }
     if(close && select) {
       close.__h3talkOriginalClose ??= close.onclick;select.__h3talkOriginalChange ??= select.onchange;
@@ -252,7 +256,7 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     if(force){dirty=false;cutNotice='';renderRows(savedEnds());}
     else if(!dirty)renderRows(savedEnds());
     $('state').textContent=talkingStatus(plan)+(plan.approved?' · 分段已确认':' · 分段待确认');
-    if(typeof window!=='undefined' && window.parent!==window)syncWorkflowStatus(window.parent,plan.id,talkingStatus(plan));
+    if(typeof window!=='undefined' && window.parent && window.parent!==window)syncWorkflowStatus(window.parent,plan.id,talkingStatus(plan));
     $('overview-meta').textContent=`${plan.duration.toFixed(3)}秒 · ${plan.segments.length}段 · ${plan.resolution_summary || (plan.config.megapixels+' MP')} · ${local?'本地生成':'RunningHub / '+plan.config.instance_type} · 音频：${plan.config.audio_processing || '旧项目沿用原处理'}`;
     $('error').textContent=actionError || plan.error || (!plan.credential_configured?'请在节点的RH API设置中保存凭据，再刷新状态。':'');
     const cutHelp=anchored()?'切点自动对齐到首尾锚定可用位置；增删切点可能联动后续切点，请试听后保存。':'';
@@ -270,7 +274,7 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
       referenceState==='different-workflow'?'请切回此项目所属口播工作流后生成。':
       referenceState==='invalid'?'画布参考图输入不完整，请检查图片与连线后再生成。':
       referenceState==='changed'?'画布参考图设置已变化；生成前会读取新图，保留已保存切点。':
-      (plan.parent_project?'已使用新图创建重做版本，旧项目保留。':'')+'生成前会读取画布当前参考图；只换图不用重新分析。更换音频或生成配置仍需重新分析。';
+      (plan.parent_project?'已使用新图创建重做版本。点击“开始 / 继续生成”生成新版，旧项目保留。':'')+'生成前会读取画布当前参考图；只换图不用重新分析。更换音频或生成配置仍需重新分析。';
     $('restore').hidden=!regenerating;$('restore').disabled=active || pending || dirty || promptDirty || !plan.regeneration_can_restore;
     $('regeneration-note').hidden=!regenerating;
     $('regeneration-note').textContent=regenerating?`第${plan.regeneration.index+1}段${redoSingle()?'':'及后续'}已加入重做。点击“开始 / 继续生成”才提交任务；可取消重做恢复旧结果。`:'';
@@ -289,6 +293,8 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     if(!$('mask').hidden && !$('mask').getAttribute('src'))$('mask').src=base+'/file/mask';
     const frozen=plan.sampling_summary;
     $('summary').textContent=`seed ${plan.config.seed} · ${(frozen?.models || []).join('，')}`+(frozen?`\n${frozen.loras.map(l=>`${l.name} × ${l.strength}`).join('，')}`:'');
+    const schedulers=frozen?.schedulers?.map(node=>node.class_type) || [];
+    if(schedulers.length)$('summary').textContent+='\n调度：'+schedulers.join('，');
     $('project-path').textContent=`项目ID：${plan.id}`;$('cloud-recovery').hidden=local;
     const unknown=plan.segments.map((row,index)=>({row,index})).filter(({row})=>row.job?.status==='creating_unknown');
     const previous=$('recover-index').value;$('recover-index').replaceChildren();
@@ -332,12 +338,14 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     const sync=window.frameElement?.__h3talkSyncReference;
     if(!sync){fail(new Error('请从口播节点打开分段面板，生成前需要核对画布参考图。'));return;}
     pending=true;actionRevision++;actionError='';apply(plan);
+    let replaced=false;
     try {
       const result=await sync(pid);
+      replaced=result.status==='forked';
       if(!['updated','unchanged'].includes(result.status))return;
       pending=false;referenceState='checked';apply(result.plan,true);
       if(run)await perform('run',{client_id:new URLSearchParams(location.search).get('client_id') || '',expected_fingerprint:result.plan.editing_fingerprint});
-    } catch(error){fail(error);}finally{pending=false;apply(plan);}
+    } catch(error){fail(error);}finally{pending=false;if(!replaced && window.frameElement)apply(plan);}
   }
   $('audio').src=base+'/file/audio';$('reference').src=base+'/file/reference';
   $('approve').onclick=saveCuts;

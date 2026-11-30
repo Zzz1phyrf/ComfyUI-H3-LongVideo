@@ -19,11 +19,11 @@ for(const [backend,oldBackend,label,other] of [['本地','runninghub','本地','
   });
   test(`redo on ${backend} only marks the segment and never submits a task`,async()=>{
     const notices=[],requests=[];
-    const run=Function('dirty','plan','row','request','endpoint','toast','load',
+    const run=Function('dirty','plan','row','request','endpoint','toast','load','owner',
       'return async()=>{'+redo+'};')(false,{approved:true,generation_backend:oldBackend},{index:1},
-      async(path,body)=>{requests.push({path,body});},x=>x,(...args)=>notices.push(args),async()=>{});
+      async(path,body)=>{requests.push({path,body});},x=>x,(...args)=>notices.push(args),async()=>{},{widgets:[{name:'audio_processing',value:'直接使用'}]});
     await run();
-    assert.deepEqual(requests,[{path:'/retry',body:{index:1,reroll:true}}]);
+    assert.deepEqual(requests,[{path:'/retry',body:{index:1,reroll:true,audio_processing:'直接使用'}}]);
     assert.equal(notices[0][0],'已加入重做');
     assert.match(notices[0][1],/开始 \/ 继续生成/);
     assert.match(notices[0][1],/当前结果保留/);

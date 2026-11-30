@@ -1,8 +1,9 @@
 """Talking project inventory and explicitly requested removal of settled projects."""
+from contextlib import ExitStack
 import shutil
 from pathlib import Path
 
-from ..core import LOCK, project_path, read_plan
+from ..core import  project_path, read_plan
 from ..storage import final_file, project_plans, project_roots
 from . import project,runner
 
@@ -30,7 +31,7 @@ def entry(root,pid):
     if plan.get('final_video'):
         candidate=final_file(root,plan['final_video'])
         if candidate.is_file():files.add(candidate)
-    return {'id':pid,'created':plan['created'],'duration':plan['duration'],'count':len(plan['segments']),
+    return {'id':pid,'name':plan.get('name',''),'created':plan['created'],'duration':plan['duration'],'count':len(plan['segments']),
         'status':plan['run_status'],'mode':'speaking','active':runner.busy(root,pid) or pending,
         'project_bytes':size(directory),'final_bytes':sum(size(path) for path in files),'has_final':bool(files),
         'directory':directory,'final_files':files}
@@ -51,7 +52,9 @@ def remove(root,payload):
         raise ValueError('请选择1–200个有效项目。')
     ids=list(dict.fromkeys(ids));delete_final=payload.get('delete_final',False)
     if type(delete_final) is not bool:raise ValueError('删除成片选项须为布尔值。')
-    with LOCK:
+    with ExitStack() as guards:
+        for pid in sorted(ids):
+            guards.enter_context(project.operation_lock(pid))
         rows=[entry(root,pid) for pid in ids]
         if any(row['active'] for row in rows):raise ValueError('项目仍在运行或有未解决任务，请先等待或继续查询。')
         reclaimed=0

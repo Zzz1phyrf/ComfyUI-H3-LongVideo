@@ -467,8 +467,8 @@ class Unified:
             try:
                 plan = read_plan(data_root(), project_id)
                 if plan.get("approved"):
-                    if audio_processing!=plan.get('audio_processing','提取人声'):
-                        raise ValueError('音频处理已改变，请重新分析并创建新项目；旧片段保留。')
+                    from .audio_preparation import require_mv_audio_mode
+                    require_mv_audio_mode(plan, audio_processing)
                     return LoadSegment().load(project_id, int(segment_index))
             except FileNotFoundError:
                 pass

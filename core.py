@@ -11,6 +11,7 @@ import uuid
 
 import numpy as np
 
+from .diagnostics import redact_plan_errors
 from .director_rules import default_config, validate_config
 from .storage import project_roots
 
@@ -153,7 +154,18 @@ def audio_file(directory, name):
 
 def read_plan(root, project_id):
     with LOCK:
-        return json.loads(state_file(project_path(root, project_id), "segments.json").read_text(encoding="utf-8"))
+        plan = json.loads(state_file(project_path(root, project_id), "segments.json").read_text(encoding="utf-8"))
+    redact_plan_errors(plan)
+    return plan
+
+
+def project_name(value):
+    if not isinstance(value, str):
+        raise ValueError("项目名称须为文本。")
+    name = value.strip()
+    if len(name) > 80 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError("项目名称最多 80 个字符，须写在一行内。")
+    return name
 
 
 def read_project_transcript(directory, plan):
@@ -177,6 +189,7 @@ def write_plan(root, plan):
         directory = project_path(root, plan["id"])
         state = directory / "state"
         state.mkdir(parents=True, exist_ok=True)
+        redact_plan_errors(plan)
         temp = state / f".segments-{uuid.uuid4().hex}.tmp"
         temp.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(state / "segments.json")
@@ -1467,6 +1480,8 @@ def request_regeneration(row, reason):
     if job and job.get("backend") == "runninghub" and job.get("status") not in {"completed", "failed", "rejected"}:
         raise ValueError("此段仍有未解决的RH任务，请先继续查询或绑定任务ID；没有丢弃任务或重复提交。")
     row["regeneration_nonce"] = uuid.uuid4().hex
+    if job and row.get('seed_overrides') and (job.get('backend') or job.get('prompt_id')):
+        row.setdefault('seed_override_context', {'backend': job.get('backend', 'local')})
     if job and job.get("status") == "completed" and job.get("video"):
         row["needs_regeneration"] = True
         row["regeneration_reason"] = str(reason)
@@ -1477,13 +1492,22 @@ def request_regeneration(row, reason):
     row.pop("regeneration_reason", None)
 
 
-def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, materials=UNSET, split_time=UNSET, remove_cut=UNSET):
+def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, materials=UNSET, split_time=UNSET, remove_cut=UNSET, transcript=None):
+    def refresh_timing(updated):
+        if transcript is not None:
+            sr = updated["sample_rate"]
+            lines = [s for s in transcript.get("segments", []) if not s.get("suspicious")]
+            for row in updated["segments"]:
+                row["text"] = " / ".join(s["text"] for s in lines
+                                        if row["start_sample"] <= sr * (s["start"] + s["end"]) / 2 < row["end_sample"])
+        decorate(updated, regenerate_prompts=False)
+
     if remove_cut is not UNSET:
         if split_time is not UNSET:
             raise ValueError('不能同时新增和删除切点。')
         from .mv_rh import require_settled
         require_settled(plan)
-        updated = edit_plan(copy.deepcopy(plan), submitted, directory, reference_default_count, materials)
+        updated = edit_plan(copy.deepcopy(plan), submitted, directory, reference_default_count, materials, transcript=transcript)
         if type(remove_cut) is not int or not 0 <= remove_cut < len(updated['segments'])-1:
             raise ValueError('请选择两个片段之间的切点；不能删除音频端点。')
         index = remove_cut
@@ -1501,7 +1525,7 @@ def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, ma
         for key in ('final_prompt', 'expanded_prompt', 'expanded_key', 'text', 'asr_suspicious_text'):
             left.pop(key, None)
         del updated['segments'][index+1]
-        decorate(updated, regenerate_prompts=False)
+        refresh_timing(updated)
         request_regeneration(left, '相邻片段已合并，需重新生成')
         changed = {i if i <= index else i-1 for i in updated.get('changed_segments', [])}
         updated['changed_segments'] = sorted(changed | {index})
@@ -1513,7 +1537,7 @@ def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, ma
         # partially update the caller's plan or discard its existing takes.
         from .mv_rh import require_settled
         require_settled(plan)
-        updated = edit_plan(copy.deepcopy(plan), submitted, directory, reference_default_count, materials)
+        updated = edit_plan(copy.deepcopy(plan), submitted, directory, reference_default_count, materials, transcript=transcript)
         try:
             seconds = float(split_time)
             if not math.isfinite(seconds):raise ValueError()
@@ -1540,7 +1564,7 @@ def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, ma
             for key in ('final_prompt', 'expanded_prompt', 'expanded_key', 'text', 'asr_suspicious_text'):
                 row.pop(key, None)
         updated['segments'].insert(index+1, right)
-        decorate(updated, regenerate_prompts=False)
+        refresh_timing(updated)
         request_regeneration(left, '原片段已拆分，需重新生成')
         request_regeneration(right, '新增片段')
         changed = {i if i <= index else i+1 for i in updated.get('changed_segments', [])}
@@ -1600,7 +1624,7 @@ def edit_plan(plan, submitted, directory=None, reference_default_count=UNSET, ma
             row["prompt"] = ""
         previous = end
     plan.update(approved=False, run_status="draft", revision=plan.get("revision", 0)+1)
-    decorate(plan, regenerate_prompts=False)
+    refresh_timing(plan)
     changed = []
     for index, (row, old_signature) in enumerate(zip(plan["segments"], old_signatures)):
         if segment_fingerprint(row) != old_signature:

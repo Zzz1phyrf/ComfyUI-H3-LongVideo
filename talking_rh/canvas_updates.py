@@ -1,7 +1,8 @@
 """Apply visible local generation settings without reanalysing approved speech."""
 import copy
 
-from ..core import LOCK,project_path,read_plan,write_plan
+from .project import operation_lock
+from ..core import project_path,read_plan,write_plan
 from . import flat,project,runner
 
 
@@ -13,7 +14,7 @@ def compatible(previous,current):
 
 
 def update(root,pid,config,input_fingerprint,expected_fingerprint):
-    with LOCK,runner.claim(project_path(root,pid)):
+    with operation_lock(pid),runner.claim(project_path(root,pid)):
         plan=read_plan(root,pid)
         if project.fingerprint(plan)!=expected_fingerprint:
             raise ValueError('项目已在其他窗口改变，请刷新后再同步画布配置。')

@@ -1,6 +1,7 @@
 """OpenAI-compatible expansion. Secrets never enter node widgets or task snapshots."""
 import base64
 import hashlib
+import ipaddress
 from http.client import HTTPException
 import io
 import json
@@ -9,6 +10,8 @@ import re
 import socket
 import ssl
 import threading
+import uuid
+import weakref
 import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -33,6 +36,11 @@ The visual_type values have strict meanings. performance means a visible perform
 Keep the result to one continuous shot. Write [Shot 1] exactly once, immediately after detailed_description:, and never write a shot label in summary or any other section. Keep every frame free of added subtitles, captions, lyrics, watermarks and graphic overlays. If writing, signage, posters, labels or interface text is visible in a reference picture, do not quote, transcribe, translate, paraphrase or describe its wording; describe it only as unreadable background signage or text. The workflow restores the original audio after generation, so do not request extra ambience, sound effects, dialogue audio or music. Return only the six-section prompt, with no Markdown fence.'''
 GUARD += '\nThe final sentence of detailed_description must explicitly state: Every frame stays free of added subtitles, captions, lyrics, watermarks and graphic overlays. Do not transcribe writing visible in the reference backgrounds. Set BOTH sound sections to the literal N/A; do not invent ambient sounds, audio recording qualities, reverberation or additional music. Use literal field labels with ASCII colons, exactly as this template:\n' + '\n\n'.join(name + (':\nN/A' if name in ('overall_soundscape', 'non_diegetic_music') else ':\n...') for name in HEADINGS)
 EXPAND_LOCK = threading.Lock()
+CACHE_LOCKS = weakref.WeakValueDictionary()
+SETTINGS_LOCK = threading.Lock()
+HTTP_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"))
+
 INTENT_RULE = '''
 Resolve the shot before writing its six sections. These rules also apply to custom style instructions:
 1. visual_type and supplied frame duration are fixed runtime constraints.
@@ -63,15 +71,31 @@ def settings_path():
     return user_data_root()/'expansion_api.json'
 
 
+class InvalidSettings(ValueError):
+    pass
+
+
 def settings():
     p = settings_path()
-    value = json.loads(p.read_text(encoding='utf-8-sig')) if p.exists() else {}
+    if not p.exists():
+        return {}
+    try:
+        value = json.loads(p.read_text(encoding='utf-8-sig'))
+        if not isinstance(value, dict) or not isinstance(value.get('base_url',''), str) or not isinstance(value.get('api_key',''),str):
+            raise ValueError
+        api_options(value)
+    except (ValueError, TypeError):
+        raise InvalidSettings("扩写 API 配置文件损坏，请重新填写地址和密钥并保存。") from None
     return value
 
 
 def public_settings():
-    c = settings()
-    return {'base_url': c.get('base_url', 'https://api.ofox.io/v1'), 'configured': bool(c.get('api_key')),
+    warning = {}
+    try:
+        c = settings()
+    except InvalidSettings as exc:
+        c, warning = {}, {'warning': str(exc)}
+    return {**warning, 'base_url': c.get('base_url', 'https://api.ofox.io/v1'), 'configured': bool(c.get('api_key')),
             **api_options(c)}
 
 
@@ -96,22 +120,45 @@ def api_options(config):
     return options
 
 
+def internal_http_host(host):
+    host = (host or '').lower().rstrip('.')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        valid = all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)
+        return bool(valid and (host.endswith(('.local', '.internal')) or
+                    (len(labels) == 1 and not re.fullmatch(r'(?:[0-9]+|0x[0-9a-f]+)', host))))
+    return (address.is_loopback or address.is_link_local or host == '0.0.0.0'
+            or any(address in network for network in HTTP_NETWORKS))
+
+
 def save_settings(base_url, api_key=None, **options):
     url = str(base_url).strip().rstrip('/')
     parts = urlsplit(url)
     if parts.scheme not in ('https', 'http') or not parts.netloc or parts.username or parts.password or parts.query or parts.fragment:
         raise ValueError('请填写有效的 API 基础地址，不要在地址中包含密钥。')
-    if parts.scheme == 'http' and parts.hostname not in ('127.0.0.1', 'localhost', '::1'):
-        raise ValueError('非本机 API 必须使用 HTTPS。')
-    c = settings()
-    if any(name not in API_DEFAULTS for name in options): raise ValueError('未知的 API 设置。')
-    c.update(api_options({**c, **options}))
-    if c.get('base_url') != url and not str(api_key or '').strip():
-        c.pop('api_key', None)
-    c['base_url'] = url
-    if api_key is not None and str(api_key).strip(): c['api_key'] = str(api_key).strip()
-    p = settings_path(); p.parent.mkdir(parents=True, exist_ok=True)
-    temp = p.with_suffix('.tmp'); temp.write_text(json.dumps(c), encoding='utf-8'); temp.replace(p)
+    if not parts.hostname or parts.port == 0:
+        raise ValueError('API 主机或端口无效。')
+    if parts.scheme == 'http' and not internal_http_host(parts.hostname):
+        raise ValueError('公网 API 必须使用 HTTPS；本机和内网地址可使用 HTTP。')
+    with SETTINGS_LOCK:
+        try:
+            c = settings()
+        except InvalidSettings:
+            c = {}
+        if any(name not in API_DEFAULTS for name in options): raise ValueError('未知的 API 设置。')
+        c.update(api_options({**c, **options}))
+        if c.get('base_url') != url and not str(api_key or '').strip():
+            c.pop('api_key', None)
+        c['base_url'] = url
+        if api_key is not None and str(api_key).strip(): c['api_key'] = str(api_key).strip()
+        p = settings_path(); p.parent.mkdir(parents=True, exist_ok=True)
+        temp = p.with_name(f'.{p.name}-{uuid.uuid4().hex}.tmp')
+        try:
+            temp.write_text(json.dumps(c), encoding='utf-8'); temp.replace(p)
+        finally:
+            temp.unlink(missing_ok=True)
     return public_settings()
 
 
@@ -190,7 +237,7 @@ def read_stream(response, first_line, config):
             delta = choice.get('delta') or {}
             if not isinstance(delta, dict): raise ValueError('扩写 API 流式 delta 格式无效。')
             parts.append(content_text(delta.get('content')))
-            if choice.get('finish_reason') is not None: finish = choice['finish_reason']
+            if choice.get('finish_reason'): finish = choice['finish_reason']
 
     line = first_line
     while line:
@@ -562,9 +609,12 @@ def validate_result(text, material):
 
 def store_prompt(path, text, model):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps({'text':text, 'model':model}, ensure_ascii=False), encoding='utf-8')
-    temporary.replace(path)
+    temporary = path.with_name(f'.{path.name}-{uuid.uuid4().hex}.tmp')
+    try:
+        temporary.write_text(json.dumps({'text':text, 'model':model}, ensure_ascii=False), encoding='utf-8')
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @logged("prompt_expansion")
@@ -579,7 +629,12 @@ def expand(material, mode, model, rule, revision=0):
     if mode == 'manual':
         return '\n\n'.join(text for text in (material.get('material_note', ''), material.get('shot_intent', '')) if text.strip()) or material['brief']
     cache = Path(material['cache_dir']); path = cache/(key+'.json')
+    # The project path is already canonical. Resolving a missing cache file on
+    # Windows can change its path prefix while another request creates the directory.
+    lock_key = path.absolute()
     with EXPAND_LOCK:
+        lock = CACHE_LOCKS.setdefault(lock_key, threading.Lock())
+    with lock:
         if path.exists():
             try:
                 return validate_result(json.loads(path.read_text(encoding='utf-8'))['text'], material)

@@ -50,7 +50,8 @@ app.registerExtension({
     const created=nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated=function() {
       created?.apply(this,arguments);
-      this.addWidget('button','RH API 设置',null,()=>showRHSettings(this),{serialize:false});
+      const button=this.addWidget('button','RH API 设置',null,()=>showRHSettings(this),{serialize:false});
+      button.serialize=false;
       alignProjectNode(this);
     };
   },

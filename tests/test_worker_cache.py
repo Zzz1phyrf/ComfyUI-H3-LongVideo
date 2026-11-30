@@ -104,6 +104,7 @@ class WorkerCacheTests(unittest.TestCase):
                 patch.dict(worker.os.environ, {}):
             worker.main()
         self.download.assert_called_once()
+        self.assertIsNone(model.transcribe.call_args.kwargs["language"])
         self.assertEqual(factory.call_count, 2)
         for call in factory.call_args_list:
             self.assertEqual(call.args[0], str(self.snapshot))

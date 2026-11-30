@@ -34,6 +34,46 @@ def config():
 
 
 class FlatTests(unittest.TestCase):
+    def test_missing_metadata_and_optional_ui_fields_do_not_mask_execution_changes(self):
+        cfg=config()
+        row=flat.clock(200000,[])[0]
+        submitted=source()
+        submitted['273']['inputs']['video-preview']='ui-only'
+        submitted['9000']['inputs']['audioUI']='player'
+        submitted['ui']={'class_type':'Power Lora Loader (rgthree)','inputs':{
+            'PowerLoraLoaderHeaderWidget':'labels','lora_1':{'on':True,'lora':'one','strength':.7}}}
+        actual=json.loads(json.dumps(submitted))
+        for key,field in (('273','video-preview'),('9000','audioUI'),('ui','PowerLoraLoaderHeaderWidget')):
+            del actual[key]['inputs'][field]
+        with tempfile.TemporaryDirectory() as tmp,patch.object(runner.controller,'probe_video',return_value={
+                'width':768,'height':1376,'r_frame_rate':'24/1','nb_read_frames':str(row['generation_frames'])}), \
+             patch.object(runner.controller,'command') as probe:
+            paths={'video':Path(tmp)/'raw.mp4'}
+            probe.return_value='{"format":{"tags":{}}}'
+            with self.assertRaisesRegex(ValueError,'prompt 执行元数据'):runner.validate_outputs(paths,submitted,row,cfg)
+            probe.return_value=json.dumps({'format':{'tags':{'prompt':json.dumps(actual)}}})
+            self.assertTrue(runner.validate_outputs(paths,submitted,row,cfg)['audio_zero_mask'])
+            actual['ui']['inputs']['lora_1']['strength']=0
+            probe.return_value=json.dumps({'format':{'tags':{'prompt':json.dumps(actual)}}})
+            with self.assertRaisesRegex(ValueError,'lora_1'):runner.validate_outputs(paths,submitted,row,cfg)
+
+    def test_summary_displays_enabled_rgthree_slots_and_sigma_shift_preserving_snapshot(self):
+        from h3talk_test.talking_rh import sampling
+        snapshot=flat.freeze(source());graph=snapshot['graph']
+        graph['rg']={'class_type':'Power Lora Loader (rgthree)','inputs':{
+            'header':'text','lora_1':{'on':True,'lora':'active.safetensors','strength':.4},
+            'lora_2':{'on':False,'lora':'muted.safetensors','strength':1},
+            'lora_3':{'on':True,'lora':'None','strength':1}}}
+        graph['shift']={'class_type':'MiniMaxH3SigmaShift','inputs':{'shift':3.}}
+        snapshot['sha256']=sampling.digest(graph)
+        before=json.dumps(snapshot)
+        summary=sampling.summary(snapshot)
+        self.assertIn({'name':'active.safetensors','strength':.4},summary['loras'])
+        self.assertNotIn('muted.safetensors',str(summary))
+        self.assertNotIn('None', [item['name'] for item in summary['loras']])
+        self.assertIn(graph['shift'],summary['schedulers'])
+        self.assertEqual(json.dumps(snapshot),before)
+
     def test_frontend_cut_alignment_saves_with_actual_backend_for_both_modes(self):
         # Use the shipped JS draft normalizer and the real save/verify path together.
         script = """

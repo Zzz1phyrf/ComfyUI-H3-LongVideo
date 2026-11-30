@@ -2,6 +2,8 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { reportUiError, withUiLogging } from "./diagnostics.js";
 
+import {projectLabel} from "./node_ui.js";
+
 async function request(path, body) {
   const response = await api.fetchApi(path, body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   const result = await response.json();
@@ -39,6 +41,7 @@ async function settingsDialog(node) {
   const {main, status, close, shade} = dialog("MiniMax H3 · MV Prompt Expander — API 设置");
   const profile = await request("/h3lv/expansion/settings");
   element("p", main, "配置仅保存在本机，不随工作流导出。更换服务后请填写对应密钥。读取模型列表或使用所选模型时，会先保存当前配置。");
+  if (profile.warning) status.textContent = profile.warning;
   const addressLabel = element("label", main, "API 基础地址");
   const address = element("input", addressLabel); address.value = profile.base_url; address.type = "url";
   const keyLabel = element("label", main, "API Key");
@@ -65,7 +68,7 @@ async function settingsDialog(node) {
   element("p", main, "不自动重试：超时请求可能已产生费用。支持标准 /chat/completions 的服务；多图扩写还需模型支持图片输入。");
   const fields = [address, key, timeout, responseMode, thinking, extra];
   const formValue = () => JSON.stringify(fields.map(field => String(field.value)));
-  let savedValue = formValue(), saving = null;
+  let savedValue = profile.warning ? null : formValue(), saving = null;
   const dirty = () => formValue() !== savedValue;
   for (const field of fields) field.oninput = field.onchange = () => {
     status.textContent = dirty() ? "配置已修改，尚未保存。点击保存、读取模型列表或使用所选模型后生效。" : "";
@@ -110,7 +113,7 @@ async function previewDialog(node) {
   element("p", main, "先在 MV Generator 节点保存素材与镜头简报。当前模型、扩写规则和分段内容完全一致时自动读取缓存，否则调用 API 重新生成。修改后保存会要求重新确认该项目。");
   const projects = element("select", main);
   const list = await request("/h3lv/projects");
-  for (const p of list) element("option", projects, `${p.mode} · ${p.count}段 · ${p.id.slice(0,8)}`).value = p.id;
+  for (const p of list) element("option", projects, projectLabel(p, `${p.mode} · ${p.count}段 · ${p.id.slice(0,8)}`)).value = p.id;
   const link = app.graph.links[node.inputs?.find(input => input.name === "material")?.link];
   const source = link && app.graph.getNodeById(link.origin_id);
   const current = source && (source.properties?.h3lv_project || widget(source,"project_id")?.value);

@@ -13,7 +13,8 @@ def build(plan,row,uploaded,previous=None):
     value = _build(plan,row,uploaded,previous)
     sampler_id = plan['config'].get('canvas',{}).get('sampler_id','270')
     bound = {sampler_id:plan['config']['seed']} if 'seed' in plan['config'] else {}
-    apply_seed_overrides(value,row,bound)
+    backend = 'local' if plan['config'].get('backend') == 'local' else 'runninghub'
+    apply_seed_overrides(value,row,bound,backend=backend)
     return value
 
 

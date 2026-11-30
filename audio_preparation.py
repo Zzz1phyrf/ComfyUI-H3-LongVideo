@@ -19,6 +19,11 @@ def validate_mode(mode):
     return mode
 
 
+def require_mv_audio_mode(plan, mode):
+    if mode != plan.get('audio_processing', EXTRACT):
+        raise ValueError('音频处理已改变，请重新分析并创建新项目；旧片段保留。')
+
+
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 

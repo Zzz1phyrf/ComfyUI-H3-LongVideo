@@ -38,6 +38,17 @@ class LocalFlatTests(unittest.TestCase):
         self.assertEqual(canvas.output_ids(cfg),{'video':'273'})
         self.assertEqual(src,before)
 
+    def test_tiled_decoder_and_null_image_keep_original_audio_contract(self):
+        src=expanded()
+        src['122']['class_type']='VAEDecodeTiled'
+        src['122']['inputs']['tile_size']=512
+        src['26000']['inputs']['image']=None
+        saved=flat.capture_canvas(src,'5')
+        self.assertEqual(saved['prompt']['122'],src['122'])
+        for edge in (None,'wrong',[],['missing',0],['249',0]):
+            invalid=copy.deepcopy(src);invalid['270']['inputs']['latent_image']=edge
+            with self.subTest(edge=edge),self.assertRaises(ValueError):flat.capture_canvas(invalid,'5')
+
     def test_wrong_anchor_audio_clock_or_decoder_rejected(self):
         for key,field,value in [('268','last_frame',['5',0]),('268','length',141),
                                 ('26000','audio',['5',canvas.SLOT['reference_audio']]),

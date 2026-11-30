@@ -235,7 +235,7 @@ class ReferenceRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(routes.rh_credentials,'public_settings',return_value={'configured':True}),\
              patch.object(runner,'start',side_effect=AssertionError('must not generate')):
             routes.register()
-            req=types.SimpleNamespace(path='/h3talk/test',match_info={'pid':self.plan['id'],'kind':kind,'action':action},json=AsyncMock(return_value=data))
+            req=types.SimpleNamespace(method=method,headers={},content_type='application/json',path='/h3talk/test',match_info={'pid':self.plan['id'],'kind':kind,'action':action},json=AsyncMock(return_value=data))
             return await handlers[(method,url)](req)
 
     async def test_real_reference_route_and_preview_use_new_asset_no_analysis(self):

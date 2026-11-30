@@ -86,6 +86,32 @@ def redact(value, key="", limit=12000):
     return text if len(text) <= limit else text[:limit] + "…[truncated]"
 
 
+def error_text(error):
+    return redact(str(error), configured_key())
+
+
+def redact_plan_errors(record):
+    """Clean failure messages in current and archived takes without touching frozen graphs."""
+    if not isinstance(record, dict):
+        return
+    if isinstance(record.get("error"), str) and record["error"]:
+        record["error"] = error_text(record["error"])
+    report = record.get("error_info")
+    if isinstance(report, dict):
+        issues = report.get("issues")
+        for detail in [report, *(issues if isinstance(issues, list) else [])]:
+            if isinstance(detail, dict) and isinstance(detail.get("reason"), str) and detail["reason"]:
+                detail["reason"] = error_text(detail["reason"])
+    for field in ("job", "replacement_previous_job", "regeneration"):
+        if record.get(field):
+            redact_plan_errors(record[field])
+    for field in ("segments", "takes", "failed_attempts", "previous_jobs", "regeneration_history", "removed_segments"):
+        items = record.get(field)
+        if isinstance(items, list):
+            for item in items:
+                redact_plan_errors(item)
+
+
 def exception_trace(error):
     # File/line/function and chained errors are enough; omit source lines and locals.
     parts, seen = [], set()

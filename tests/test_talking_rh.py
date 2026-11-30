@@ -88,6 +88,43 @@ class LifecycleTests(unittest.TestCase):
             path=project.project_path(root,pid)/'final.mp4';path.write_bytes(b'assembled');return str(path)
         runner.run_project(self.root,self.pid,self.client,validate=lambda *args:{'actual_seed':999,'audio_zero_mask':True},assemble=assemble,sleep=lambda _:None)
 
+    def test_status_probe_and_writer_share_lock_but_detect_an_active_run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+
+        entered, release = Event(), Event()
+        claim = runner.claim
+        lock = project.operation_lock(self.pid)
+
+        def polling_claim(directory):
+            handle = claim(directory)
+            entered.set()
+            if not release.wait(5):
+                handle.close()
+                raise AssertionError('status probe timed out')
+            return handle
+
+        def writer():
+            with project.operation_lock(self.pid), claim(self.dir):
+                return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(runner, 'claim', side_effect=polling_claim):
+            probe = pool.submit(runner.busy, self.root, self.pid)
+            try:
+                self.assertTrue(entered.wait(5))
+                acquired = lock.acquire(blocking=False)
+                if acquired:
+                    lock.release()
+                self.assertFalse(acquired, 'polling must hold the operation lock until its run.lock probe closes')
+                write = pool.submit(writer)
+            finally:
+                release.set()
+            self.assertFalse(probe.result(timeout=5))
+            self.assertTrue(write.result(timeout=5))
+        with claim(self.dir):
+            self.assertTrue(runner.busy(self.root, self.pid))
+
     def test_approval_blocks_cloud_calls(self):
         p=project.read_plan(self.root,self.pid);p['approved']=False;project.write_plan(self.root,p)
         with self.assertRaises(ValueError):self.run_project()
@@ -107,6 +144,18 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(remote.RemoteError):self.run_project()
         self.client.fail_create=False
         self.assertEqual(project.read_plan(self.root,self.pid)['segments'][0]['job']['status'],'creating_unknown')
+        with self.assertRaises(ValueError):self.run_project()
+        self.assertEqual(len(self.client.created),1)
+
+    def test_invalid_download_preserves_files_and_marks_known_task_failed(self):
+        def invalid(*_):raise ValueError('bad metadata Bearer synthetic-fixture')
+        with self.assertRaisesRegex(ValueError,'bad metadata'):
+            runner.run_project(self.root,self.pid,self.client,validate=invalid,sleep=lambda _:None)
+        job=project.read_plan(self.root,self.pid)['segments'][0]['job']
+        self.assertEqual((job['status'],job['provider_status']),('failed','SUCCESS'))
+        self.assertTrue(job['task_id'])
+        self.assertTrue((Path(job['directory'])/'raw.mp4').is_file())
+        self.assertNotIn('synthetic-fixture',job['error'])
         with self.assertRaises(ValueError):self.run_project()
         self.assertEqual(len(self.client.created),1)
 

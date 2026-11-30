@@ -212,6 +212,17 @@ class LifecycleTests(unittest.TestCase):
             runner.run_project(self.root,self.pid,self.client,validate=lambda *_:{},assemble=assemble or merge,sleep=lambda _:None)
         return project.read_plan(self.root,self.pid)
 
+    def test_seam_commit_preserves_a_pause_received_during_decode(self):
+        saved=self.run_project()
+        saved.pop('overlap_seams',None);project.write_plan(self.root,saved)
+        def decode(*_):
+            runner.change(self.root,self.pid,lambda p:p.update(pause_requested=True))
+            return frames()
+        result=overlap.resolve(self.root,saved,decode_frames=decode)
+        self.assertTrue(result['pause_requested'])
+        self.assertTrue(result['overlap_seams'])
+        self.assertTrue(project.read_plan(self.root,self.pid)['pause_requested'])
+
     def test_manual_drag_invalidates_only_changed_audio_intervals_and_keeps_old_media(self):
         old=self.run_project();cuts=old['overlap_cuts'][1:-1]
         changed=[(cuts[0]+1)/24,*[f/24 for f in cuts[1:]]]

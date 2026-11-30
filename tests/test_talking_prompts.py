@@ -130,7 +130,7 @@ class PromptRouteTests(unittest.IsolatedAsyncioTestCase):
              patch.object(runner,'make_client',side_effect=AssertionError('Draft routes cannot start compute')),\
              patch.object(routes.rh_credentials,'public_settings',return_value={'configured':True}):
             routes.register()
-            req=types.SimpleNamespace(path='/h3talk/test',match_info={'pid':self.pid,'action':'prompt'},json=AsyncMock(return_value=data))
+            req=types.SimpleNamespace(method=method,headers={},content_type='application/json',path='/h3talk/test',match_info={'pid':self.pid,'action':'prompt'},json=AsyncMock(return_value=data))
             result=await handlers[(method,path)](req)
         return result.status,json.loads(result.text)
 

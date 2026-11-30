@@ -3,7 +3,8 @@ import hashlib
 import json
 import time
 
-from ..core import LOCK, inside, project_path, read_plan, write_plan
+from .project import operation_lock
+from ..core import inside, project_path, read_plan, write_plan
 from . import overlap
 
 
@@ -82,7 +83,7 @@ def save_draft(root,pid,index,text,expected_sha256):
     if not isinstance(text,str) or not text.strip() or len(text)>32000:
         raise ValueError('提示词须为1至32000字的非空文本。')
     directory=project_path(root,pid)
-    with LOCK,claim(directory):
+    with operation_lock(pid),claim(directory):
         plan=read_plan(root,pid)
         if not overlap.enabled(plan):raise ValueError('旧版续接项目仅展示历史提示词；编辑请使用独立分段项目。')
         if not 0<=index<len(plan['segments']):raise ValueError('分段编号超出范围。')

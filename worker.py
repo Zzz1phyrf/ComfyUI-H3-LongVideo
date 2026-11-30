@@ -80,7 +80,7 @@ def main():
             compute_type="float16" if device == "cuda" else "int8",
             download_root=str(download_root), local_files_only=True)
         try:
-            iterator, info = model.transcribe(audio, language="zh", beam_size=5,
+            iterator, info = model.transcribe(audio, language=None, beam_size=5,
                 temperature=0.0, word_timestamps=True, vad_filter=False,
                 condition_on_previous_text=False)
             segments = []

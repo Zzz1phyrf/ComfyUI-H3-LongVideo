@@ -13,10 +13,15 @@ from .. import controller
 from ..diagnostics import logged, record_error, record_event, redact, configured_key
 from ..core import LOCK, audio_file, inside, project_path, read_plan, write_plan
 from .graph import build
-from .project import digest, output_size, fingerprint, latent_frames, verify_assets, reference_assets, unmasked, verify_saved_job, condition_audio
+from .project import operation_lock, digest, output_size, fingerprint, latent_frames, verify_assets, reference_assets, unmasked, verify_saved_job, condition_audio
 from .remote import Client, Rejected
 from .canvas import output_ids
 from . import overlap, continuity
+from ..controller import InvalidMediaError
+
+
+class IncompleteOutputs(RuntimeError):
+    """A successful task may briefly have an incomplete results listing."""
 
 THREADS = {}
 
@@ -55,12 +60,13 @@ def claim(directory):
 
 
 def busy(root,pid):
-    try:
-        handle = claim(project_path(root,pid))
-    except ValueError:
-        return True
-    handle.close()
-    return False
+    with operation_lock(pid):
+        try:
+            handle = claim(project_path(root,pid))
+        except ValueError:
+            return True
+        handle.close()
+        return False
 
 
 def change(root,pid,fn):
@@ -82,12 +88,20 @@ def validate_outputs(paths,graph,row,config):
             if source.get_slice('latent_tensor').get_shape() != [1,24,latent_frames(row['generation_frames']),height//16,width//16]:
                 raise ValueError('返回的续接latent形状无效，已保留任务供检查。')
     result = controller.command(['ffprobe','-v','error','-show_entries','format_tags=prompt','-of','json',str(paths['video'])])
-    actual = json.loads(json.loads(result)['format']['tags']['prompt'])
+    try:
+        actual = json.loads(json.loads(result)['format']['tags']['prompt'])
+        if not isinstance(actual, dict):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ValueError('原片缺少有效的 prompt 执行元数据，无法核实生成参数。请启用视频元数据后手动重试。') from None
     for key,node in graph.items():
-        if actual[key]['class_type'] != node['class_type']:
+        observed = actual.get(key)
+        if not isinstance(observed, dict) or observed.get('class_type') != node['class_type'] or not isinstance(observed.get('inputs'), dict):
             raise ValueError('实际执行节点与提交图不一致。')
         for name,value in node['inputs'].items():
-            if name!='filename_prefix' and actual[key]['inputs'].get(name)!=value:
+            if name == 'filename_prefix' or controller.display_input(node['class_type'], name):
+                continue
+            if name not in observed['inputs'] or observed['inputs'][name] != value:
                 raise ValueError(f'实际执行参数与提交图不一致：{key}/{name}。')
     Path(paths['video']).with_name('actual_graph.json').write_text(json.dumps(actual,ensure_ascii=False,indent=2),encoding='utf-8')
     canvas=config.get('canvas',{})
@@ -141,6 +155,7 @@ def halt_requested(root,pid):
 
 
 def run_project(root,pid,client,*,validate=validate_outputs,assemble=None,sleep=time.sleep):
+    from safetensors import SafetensorError
     directory = project_path(root,pid)
     plan = read_plan(root,pid)
     verify_assets(root,plan)
@@ -236,41 +251,55 @@ def run_project(root,pid,client,*,validate=validate_outputs,assemble=None,sleep=
                 raise TimeoutError('本次等待超过90分钟，已保留任务ID；继续时查询同一任务。')
             sleep(15)
         report(root,pid,'download',index)
-        selected = {};outputs=output_ids(plan['config'])
-        for item in result.get('results') or []:
-            node = str(item.get('nodeId'))
-            if node not in outputs.values():
-                continue
-            kind = next(k for k,v in outputs.items() if v==node)
-            if kind in selected:
-                raise ValueError('任务返回多个同名输出，已停止以免误用。')
-            suffix = str(item.get('outputType','')).lower()
-            if suffix not in (('latent',) if kind=='latent' else ('mp4',)):
-                raise ValueError('输出类型与口播模板不一致。')
-            selected[kind] = folder/({'video':'raw.mp4','latent':'video.latent','preview':'preview.mp4'}[kind])
-            client.download(item['url'],selected[kind])
+        def invalid_output(exc):
+            job.update(status='failed', error=redact(str(exc),configured_key(),2400))
+            change(root,pid,lambda p:p['segments'][index].update(job=job))
+        try:
+            downloads = []
+            selected = {};outputs=output_ids(plan['config'])
+            for item in result.get('results') or []:
+                node = str(item.get('nodeId'))
+                if node not in outputs.values():
+                    continue
+                kind = next(k for k,v in outputs.items() if v==node)
+                if kind in selected:
+                    raise ValueError('任务返回多个同名输出，已停止以免误用。')
+                suffix = str(item.get('outputType','')).lower()
+                if suffix not in (('latent',) if kind=='latent' else ('mp4',)):
+                    raise ValueError('输出类型与口播模板不一致。')
+                selected[kind] = folder/({'video':'raw.mp4','latent':'video.latent','preview':'preview.mp4'}[kind])
+                downloads.append((item['url'], selected[kind]))
+            required={'video'} if overlap.enabled(plan) and not continuity.enabled(plan) else {'video','latent'}
+            if not required.issubset(selected) or ('preview' in outputs and 'preview' not in selected):
+                if overlap.enabled(plan):raise IncompleteOutputs('任务未返回本窗口原片视频，请检查SaveVideo输出；已保存任务ID，继续只查询同一任务。')
+                raise IncompleteOutputs('缺少视频或续接latent。已保存任务ID，不会重建任务。')
+        except (ValueError, KeyError) as exc:
+            invalid_output(exc)
+            raise
+        for url, target in downloads:
+            client.download(url, target)
         report(root,pid,'validate',index)
-        required={'video'} if overlap.enabled(plan) and not continuity.enabled(plan) else {'video','latent'}
-        if not required.issubset(selected) or ('preview' in outputs and 'preview' not in selected):
-            if overlap.enabled(plan):raise ValueError('任务未返回本窗口原片视频，请检查SaveVideo输出；已保存任务ID，继续只查询同一任务。')
-            raise ValueError('缺少视频或续接latent。已保存任务ID，不会重建任务。')
-        audit = validate(selected,graph,row,plan['config'])
-        if index and continuity.enabled(plan):
-            previous=read_plan(root,pid)['segments'][index-1]
-            audit['continuation_prefix']=continuity.validate_prefix(previous['job']['latent'],selected['latent'],row['continuity_prefix_index'])
-        if index and plan['config'].get('talking_profile')=='ref2va-v1':
-            previous=read_plan(root,pid)['segments'][index-1]
-            if plan['config'].get('backend')!='local' and graph['270']['class_type']=='SamplerCustom':
-                from .prefix import canonicalize
-                raw=selected['latent']
-                selected['latent'],proof=canonicalize(previous['job']['latent'],raw,folder/'carry.latent',previous['tail_token_start'])
-                selected['raw_latent']=raw
-                audit['raw_continuation_prefix']=proof
-            audit['continuation_prefix']=validate_prefix(previous['job']['latent'],selected['latent'],previous['tail_token_start'])
-        if 'preview' in selected:
-            preview=controller.probe_video(selected['preview'])
-            if int(preview['nb_read_frames'])!=row['edit_frames'] or preview['r_frame_rate']!='24/1':
-                raise ValueError('本段预览的裁切或帧率与实际保留内容不一致。')
+        try:
+            audit = validate(selected,graph,row,plan['config'])
+            if index and continuity.enabled(plan):
+                previous=read_plan(root,pid)['segments'][index-1]
+                audit['continuation_prefix']=continuity.validate_prefix(previous['job']['latent'],selected['latent'],row['continuity_prefix_index'])
+            if index and plan['config'].get('talking_profile')=='ref2va-v1':
+                previous=read_plan(root,pid)['segments'][index-1]
+                if plan['config'].get('backend')!='local' and graph['270']['class_type']=='SamplerCustom':
+                    from .prefix import canonicalize
+                    raw=selected['latent']
+                    selected['latent'],proof=canonicalize(previous['job']['latent'],raw,folder/'carry.latent',previous['tail_token_start'])
+                    selected['raw_latent']=raw
+                    audit['raw_continuation_prefix']=proof
+                audit['continuation_prefix']=validate_prefix(previous['job']['latent'],selected['latent'],previous['tail_token_start'])
+            if 'preview' in selected:
+                preview=controller.probe_video(selected['preview'])
+                if int(preview['nb_read_frames'])!=row['edit_frames'] or preview['r_frame_rate']!='24/1':
+                    raise ValueError('本段预览的裁切或帧率与实际保留内容不一致。')
+        except (ValueError, TypeError, KeyError, InvalidMediaError, SafetensorError) as exc:
+            invalid_output(exc)
+            raise
         (folder/'execution_audit.json').write_text(json.dumps(audit,ensure_ascii=False,indent=2),encoding='utf-8')
         job.update(status='completed',edit_start_frame=row['edit_start_frame'],**{k:str(v) for k,v in selected.items()},
                    **{k+'_sha256':digest(v) for k,v in selected.items()})
@@ -279,7 +308,7 @@ def run_project(root,pid,client,*,validate=validate_outputs,assemble=None,sleep=
         change(root,pid,lambda p:p['segments'][index].update(job=job))
         if overlap.enabled(plan):
             report(root,pid,'seams',index)
-            with LOCK:overlap.resolve(root,read_plan(root,pid))
+            overlap.resolve(root,read_plan(root,pid))
     if halt_requested(root,pid):return
     change(root,pid,lambda p:p.update(run_status='merging'))
     report(root,pid,'merge',len(plan['segments'])-1)
@@ -290,7 +319,7 @@ def run_project(root,pid,client,*,validate=validate_outputs,assemble=None,sleep=
 
 @logged('talking_start', workflow='口播')
 def start(root,pid,client_factory=make_client,client_id=None):
-    with LOCK:
+    with operation_lock(pid):
         directory = project_path(root,pid)
         handle = claim(directory)
         try:
@@ -322,8 +351,16 @@ def start(root,pid,client_factory=make_client,client_id=None):
                 message = redact(str(exc),configured_key(),1200)
                 change(root,pid,lambda p:p.update(run_status='failed',error=message[:1200]))
             finally:
-                handle.close()
-                with LOCK:THREADS.pop(pid,None)
+                with LOCK:
+                    THREADS.pop(pid,None)
+                    handle.close()
         thread = threading.Thread(target=work,name=f'h3talk-{pid[:8]}',daemon=True)
-        THREADS[pid]=thread
-        thread.start()
+        with LOCK:
+            THREADS[pid]=thread
+        try:
+            thread.start()
+        except RuntimeError:
+            with LOCK:
+                THREADS.pop(pid,None)
+                handle.close()
+            raise
