@@ -120,14 +120,17 @@ export function materialEditor(parent, {projectId, index = 0, refs = [], note = 
   upload.onchange = async () => {
     const files = [...upload.files]; upload.value = "";
     if (!files.length) return;
+    const baseCount = inherited() ? value.length : value.length;
+    if (baseCount + files.length > 6) {window.alert("每段最多 6 张图片，请减少所选文件。"); return;}
     if (inherited()) {sourceSelect.value='custom'; render();}
-    if (value.length + files.length > 6) {window.alert("每段最多 6 张图片，请减少所选文件。"); return;}
     uploading = true; add.disabled = true;
     try {
       for (const file of files) {
         const form = new FormData(); form.append("index", String(index)); form.append("image", file, file.name);
-        const response = await api.fetchApi(`/h3lv/project/${projectId}/refs`, {method:"POST", body:form});
-        const result = await response.json();
+        const response = await api.fetchApi(`/h3lv/project/${encodeURIComponent(projectId)}/refs`, {method:"POST", body:form});
+        let result;
+        try { result = await response.json(); }
+        catch { throw new Error(`上传失败（HTTP ${response.status}）：服务返回了非 JSON 响应。`); }
         if (!response.ok) throw new Error(result.error || "上传失败");
         value.push(result.name); changed(); render();
       }

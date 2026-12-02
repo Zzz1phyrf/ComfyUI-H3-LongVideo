@@ -344,15 +344,17 @@ def register_routes():
         delete_final = bool(payload.get("delete_final"))
         root, finals = data_root(), final_root()
         mirrors = Path(folder_paths.get_input_directory())/REFERENCE_MIRROR_ROOT
-        with LOCK:
-            active = [project_id for project_id in project_ids if project_id in controller.TASKS]
-            if active:
-                raise ValueError("选中的项目仍在生成或合成，请等待任务结束后再删除。")
-            entries = [project_storage_entry(root, project_id, finals, mirrors)
-                       for project_id in project_ids]
-            if any(entry["active"] for entry in entries):
-                raise ValueError("项目仍有未解决的RH任务，请先继续查询或绑定任务ID，再删除项目。")
-            reclaimed = sum(remove_project_storage(entry, delete_final) for entry in entries)
+        def perform_delete():
+            with LOCK:
+                active = [project_id for project_id in project_ids if project_id in controller.TASKS]
+                if active:
+                    raise ValueError("选中的项目仍在生成或合成，请等待任务结束后再删除。")
+                entries = [project_storage_entry(root, project_id, finals, mirrors)
+                           for project_id in project_ids]
+                if any(entry["active"] for entry in entries):
+                    raise ValueError("项目仍有未解决的RH任务，请先继续查询或绑定任务ID，再删除项目。")
+                return sum(remove_project_storage(entry, delete_final) for entry in entries)
+        reclaimed = await asyncio.to_thread(perform_delete)
         return web.json_response({"deleted": project_ids, "delete_final": delete_final,
                                   "reclaimed_bytes": reclaimed})
 
@@ -465,7 +467,12 @@ def register_routes():
                 index = int((await part.text()).strip() or 0)
             elif part.name == "image":
                 filename = part.filename or ""
-                content = await part.read(decode=False)
+                chunks = bytearray()
+                while chunk := await part.read_chunk(65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > MAX_REFERENCE_BYTES:
+                        raise ValueError("单张参考图不能超过 32 MiB。")
+                content = bytes(chunks)
         if not filename:
             raise ValueError("没有收到参考图文件。")
         with LOCK:

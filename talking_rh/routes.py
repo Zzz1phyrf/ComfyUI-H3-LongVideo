@@ -169,8 +169,10 @@ def register():
 
     @routes.get('/h3talk/project/{pid}/panel')
     async def panel(request):
-        project_path(root(),request.match_info['pid'])
-        return web.FileResponse(WEB/'talking_panel.html')
+        async def action():
+            project_path(root(),request.match_info['pid'])
+            return web.FileResponse(WEB/'talking_panel.html')
+        return await endpoint(request,action)
 
     @routes.get('/h3talk/project/{pid}')
     async def get(request):
@@ -329,13 +331,24 @@ def register():
                         plan['segments'][index].pop('job',None)
                         write_plan(root(),plan)
                     elif name=='recover':
-                        index=int(data['index']);task_id=str(data['task_id']).strip()
+                        index=int(data['index'])
                         if not 0<=index<len(plan['segments']):raise ValueError('段号超出范围。')
                         job=plan['segments'][index].get('job',{})
-                        if job.get('status')!='creating_unknown' or not task_id.isdigit():
-                            raise ValueError('请为创建结果未知的片段填写有效RH任务ID。')
-                        job.update(task_id=task_id,status='submitted')
-                        write_plan(root(),plan)
+                        if data.get('confirmed_no_task') is True:
+                            if job.get('status')!='creating_unknown' or job.get('task_id'):
+                                raise ValueError('仅没有任务ID的未知创建占位可以清除。')
+                            if data.get('expected_created') is not None and job.get('created')!=data.get('expected_created'):
+                                raise ValueError('该段任务状态已变化，请刷新后再核实。')
+                            job.update(status='failed',provider_status='UNKNOWN_CLEARED',
+                                       error='用户已核实RH后台无此任务，清除未知占位，可重试本段。')
+                            plan.update(run_status='paused',error='')
+                            write_plan(root(),plan)
+                        else:
+                            task_id=str(data.get('task_id','')).strip()
+                            if job.get('status')!='creating_unknown' or not task_id.isdigit():
+                                raise ValueError('请为创建结果未知的片段填写有效RH任务ID。')
+                            job.update(task_id=task_id,status='submitted')
+                            write_plan(root(),plan)
                     else:raise ValueError('操作无效。')
             return public(read_plan(root(),pid))
         async def action():

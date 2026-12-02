@@ -1,6 +1,7 @@
 """Single RH task transport. Credentials and result URLs are never persisted."""
 import json
 import logging
+import re
 import socket
 import ssl
 from pathlib import Path
@@ -124,21 +125,34 @@ class Client:
             raise error(f'RH请求或返回内容未能确认：{detail}。任务ID如已保存，继续时只查询该任务；不会自动重建。') from None
 
     def upload(self,path):
-        try:
-            with Path(path).open('rb') as stream:
-                response = requests.post(self.config['base_url']+'/openapi/v2/media/upload/binary',
-                    headers=self.headers,files={'file':(Path(path).name,stream)},timeout=180)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data,dict):
-                raise RemoteError('RH素材上传返回格式无效；尚未提交新的生成任务。')
-            record = data.get('data')
-            name = (record.get('filename') or record.get('fileName')) if isinstance(record,dict) else None
-            if data.get('code') not in (0,200) or not isinstance(name,str) or not name.strip():
-                raise RemoteError('RH素材上传被拒绝：'+response_reason(data,self.key))
-            return name
-        except (requests.RequestException,ValueError):
-            raise RemoteError('素材上传失败，尚未提交新的生成任务。请检查网络后继续。') from None
+        for attempt in range(3):
+            try:
+                with Path(path).open('rb') as stream:
+                    response = requests.post(self.config['base_url']+'/openapi/v2/media/upload/binary',
+                        headers=self.headers,files={'file':(Path(path).name,stream)},timeout=180)
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data,dict):
+                    raise RemoteError('RH素材上传返回格式无效；尚未提交新的生成任务。')
+                record = data.get('data')
+                name = (record.get('filename') or record.get('fileName')) if isinstance(record,dict) else None
+                if data.get('code') not in (0,200) or not isinstance(name,str) or not name.strip():
+                    raise RemoteError('RH素材上传被拒绝：'+response_reason(data,self.key))
+                return name
+            except (requests.RequestException,ValueError) as exc:
+                response = getattr(exc, 'response', None)
+                status = response.status_code if response is not None else None
+                retryable = (not isinstance(exc, requests.HTTPError)
+                             or status is not None and (status == 429 or status >= 500))
+                if retryable and attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                data = {}
+                if response is not None:
+                    try:data = response.json()
+                    except ValueError:pass
+                detail = response_reason(data, self.key, status) if status is not None else type(exc).__name__
+                raise RemoteError(f'素材上传失败（{detail}），尚未提交新的生成任务。请检查网络、密钥或文件大小后继续。') from None
 
     def create(self,graph):
         seed_node=str(self.config.get('seed_node','270'))
@@ -158,7 +172,7 @@ class Client:
             'nodeInfoList':overrides,
             'instanceType':self.config['instance_type'],'addMetadata':True,'apiKey':self.key},120)
         code = data.get('code')
-        if type(code) is not int and not (isinstance(code,str) and code.lstrip('-').isdigit()):
+        if type(code) is not int and not (isinstance(code,str) and re.fullmatch(r'-?[0-9]+', code)):
             raise RemoteError('RH未返回有效建单状态，创建结果未知；请核对原任务。')
         if int(code)!=0:
             raise Rejected('RH拒绝创建任务：'+response_reason(data,self.key))
@@ -183,12 +197,13 @@ class Client:
             raise RemoteError('RH工作流不是有效API图；尚未提交生成任务。') from None
 
     def query(self,task_id):
-        for attempt in range(3):
+        delays = (0.5, 1.0, 2.0, 4.0)
+        for attempt in range(len(delays) + 1):
             try:
                 return self._post('/openapi/v2/query',{'taskId':str(task_id)})
             except TransientRemoteError:
-                if attempt==2:raise
-                time.sleep(attempt+1)
+                if attempt == len(delays):raise
+                time.sleep(delays[attempt])
 
     def download(self,url,target):
         if urlsplit(url).scheme!='https' or not urlsplit(url).hostname:
@@ -196,22 +211,30 @@ class Client:
         target = Path(target)
         if target.is_file():
             return
-        partial = target.with_name('.'+target.name+'.'+uuid.uuid4().hex+'.part')
-        created = False
-        try:
-            with requests.get(url,stream=True,timeout=180) as response:
-                response.raise_for_status()
-                with partial.open('xb') as stream:
-                    created = True
-                    for block in response.iter_content(1024*1024):
-                        stream.write(block)
-            partial.replace(target)
-        except requests.RequestException as exc:
-            reason=f'HTTP {exc.response.status_code}' if exc.response is not None else type(exc).__name__
-            raise RemoteError(f'RH结果下载失败（{reason}）。已保存任务ID，继续时只下载同一任务，不重复生成。') from None
-        finally:
-            if created:
-                try:
-                    partial.unlink(missing_ok=True)
-                except OSError as exc:
-                    logging.warning('[H3LongVideo] 无法清理本次下载残片（%s）：%s', type(exc).__name__, partial)
+        for attempt in range(3):
+            partial = target.with_name('.'+target.name+'.'+uuid.uuid4().hex+'.part')
+            created = False
+            try:
+                with requests.get(url,stream=True,timeout=180) as response:
+                    response.raise_for_status()
+                    with partial.open('xb') as stream:
+                        created = True
+                        for block in response.iter_content(1024*1024):
+                            stream.write(block)
+                partial.replace(target)
+                return
+            except requests.RequestException as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                retryable = (not isinstance(exc, requests.HTTPError)
+                             or status is not None and (status == 429 or status >= 500))
+                if retryable and attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                reason=f'HTTP {status}' if status is not None else type(exc).__name__
+                raise RemoteError(f'RH结果下载失败（{reason}）。已保存任务ID，继续时只下载同一任务，不重复生成。') from None
+            finally:
+                if created:
+                    try:
+                        partial.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logging.warning('[H3LongVideo] 无法清理本次下载残片（%s）：%s', type(exc).__name__, partial)

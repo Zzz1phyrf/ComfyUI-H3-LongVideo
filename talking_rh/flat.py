@@ -7,6 +7,8 @@ import copy
 import json
 import math
 from pathlib import Path
+import re
+import shutil
 import uuid
 
 PROFILE = 'fl2va-flat-rh-v1'
@@ -97,8 +99,17 @@ def prompt(text, frames):
               f'Picture 2 (from Shot 1) aligns with the {frames/24:.2f}-second mark of the target video.')
     text = text.strip()
     # Saved take/draft evidence may already contain a complete FL2VA prompt.
-    if 'integrated_multimodal_description:' in text:
-        return header + '\n\n' + text[text.index('integrated_multimodal_description:'):].rstrip() + '\n'
+    match = re.search(r'integrated_multimodal_description:', text, re.IGNORECASE)
+    if match:
+        prefix = text[:match.start()].strip()
+        body = 'integrated_multimodal_description:' + text[match.end():].rstrip()
+        if prefix and not prefix.startswith('How the reference pictures align with the target video'):
+            shot = re.search(r'(\[\s*Shot\s*1\s*\][ \t]*)', body, re.IGNORECASE)
+            if shot:
+                body = body[:shot.end()] + prefix + ' ' + body[shot.end():]
+            else:
+                return header + '\n\n' + prefix + '\n\n' + body + '\n'
+        return header + '\n\n' + body + '\n'
     return (header + '\n\nintegrated_multimodal_description:\n[Shot 1] ' + text +
             '\n\noverall_soundscape:\nThe supplied speech forms the soundtrack of this recording.'
             '\n\nnon_diegetic_music:\nN/A\n')
@@ -236,7 +247,7 @@ def build(plan, row, uploaded):
 def assemble(root, plan):
     """Crop raw frames once and reset the video clock; retain continuous source audio."""
     from .. import controller
-    from ..core import audio_file, inside, project_path, read_plan, write_plan
+    from ..core import audio_file, inside, project_path
     from .project import digest
     directory=project_path(root,plan['id'])
     source=audio_file(directory,'source.wav')
@@ -244,21 +255,26 @@ def assemble(root, plan):
     outputs=Path(root).resolve().parent/'final_videos';outputs.mkdir(parents=True,exist_ok=True)
     target=outputs/f'{plan["id"]}_flat_{uuid.uuid4().hex[:12]}.mp4'
     temporary=target.with_suffix('.tmp.mp4')
-    args=['ffmpeg','-v','error','-n'];filters=[]
+    work_root=directory/'work';work_root.mkdir(exist_ok=True)
+    work=work_root/f'flat_assembly_{uuid.uuid4().hex[:8]}';work.mkdir()
     rows=plan['segments'];total=math.ceil(plan['samples']/1000)
-    for i,row in enumerate(rows):
-        raw=inside(directory,row['job']['video'])
-        if digest(raw)!=row['job']['video_sha256']:raise ValueError('原片已变化，已停止合并。')
-        args+=['-i',str(raw)]
-        filters.append(f'[{i}:v]trim=end_frame={row["edit_frames"]},setpts=PTS-STARTPTS[v{i}]')
-    args+=['-i',str(source)]
-    filters+=[''.join(f'[v{i}]' for i in range(len(rows)))+f'concat=n={len(rows)}:v=1:a=0[cat]',
-              '[cat]settb=1/24,setpts=N[v]',
-              f'[{len(rows)}:a]apad,atrim=end_sample={total*1000},asetpts=PTS-STARTPTS[a]']
     try:
-        controller.command(args+['-filter_complex',';'.join(filters),'-map','[v]','-map','[a]',
-            '-c:v','libx264','-crf','17','-pix_fmt','yuv420p','-r','24','-fps_mode','cfr',
-            '-c:a','aac','-b:a','192k','-movflags','+faststart',str(temporary)])
+        clips=[]
+        for i,row in enumerate(rows):
+            raw=inside(directory,row['job']['video'])
+            if digest(raw)!=row['job']['video_sha256']:raise ValueError('原片已变化，已停止合并。')
+            clip=work/f'{i:04d}.mp4'
+            controller.command(['ffmpeg','-v','error','-n','-i',str(raw),'-an',
+                '-vf',f'trim=end_frame={row["edit_frames"]},setpts=N/(24*TB)',
+                '-r','24','-fps_mode','cfr','-c:v','libx264','-crf','17','-pix_fmt','yuv420p',
+                '-video_track_timescale','24000','-movie_timescale','24000',str(clip)])
+            clips.append(clip)
+        listing=work/'concat.txt'
+        listing.write_text('\n'.join(f"file '{clip.name}'" for clip in clips),encoding='utf-8')
+        controller.command(['ffmpeg','-v','error','-n','-f','concat','-safe','1','-i',str(listing),
+            '-i',str(source),'-filter_complex',f'[1:a]apad,atrim=end_sample={total*1000},asetpts=PTS-STARTPTS[a]',
+            '-map','0:v:0','-map','[a]','-c:v','copy','-c:a','aac','-b:a','192k',
+            '-video_track_timescale','24000','-movie_timescale','24000','-movflags','+faststart',str(temporary)])
         if int(controller.probe_video(temporary)['nb_read_frames'])!=total:raise ValueError('首尾锚定成片帧数不符。')
         temporary.replace(target)
         from .runner import change
@@ -267,3 +283,4 @@ def assemble(root, plan):
         return str(target)
     finally:
         temporary.unlink(missing_ok=True)
+        shutil.rmtree(work,ignore_errors=True)

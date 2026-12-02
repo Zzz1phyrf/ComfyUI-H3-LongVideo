@@ -209,19 +209,25 @@ def separate(audio, sr):
         raise ValueError("人声分离支持单声道或双声道。")
     if sr != 44100:
         x = resample(x, sr, 44100)
+    if hasattr(mm, "unload_all_models"):
+        mm.unload_all_models()
+    if hasattr(mm, "soft_empty_cache"):
+        mm.soft_empty_cache()
     model = hdemucs_high(sources=["drums", "bass", "other", "vocals"])
     model.load_state_dict(torch.load(checkpoint, weights_only=True, map_location="cpu"))
-    model.eval().to(device)
+    model.eval()
     mean, std = x.mean(0).mean(), x.mean(0).std().clamp_min(1e-8)
     normalized = (x-mean)/std
-    output, weights = torch.zeros_like(x), torch.zeros(x.shape[1])
     chunk, overlap = 8*44100, 44100
-    try:
+
+    def run_on(target_device):
+        model.to(target_device)
+        output, weights = torch.zeros_like(x), torch.zeros(x.shape[1])
         with torch.inference_mode():
             for start in range(0, x.shape[1], chunk-overlap):
                 mm.throw_exception_if_processing_interrupted()
                 end = min(start+chunk, x.shape[1])
-                value = model(normalized[:, start:end].unsqueeze(0).to(device))[0, 3].cpu()
+                value = model(normalized[:, start:end].unsqueeze(0).to(target_device))[0, 3].cpu()
                 w = torch.ones(end-start)
                 fade = min(overlap, len(w))
                 if start:
@@ -232,7 +238,19 @@ def separate(audio, sr):
                 weights[start:end] += w
                 if end == x.shape[1]:
                     break
-        output = output/weights.clamp_min(1e-8)*std+mean
+        return output/weights.clamp_min(1e-8)*std+mean
+
+    try:
+        try:
+            output = run_on(device)
+        except RuntimeError as exc:
+            if getattr(device, "type", str(device)) != "cpu" and "out of memory" in str(exc).lower():
+                model.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                output = run_on(torch.device("cpu"))
+            else:
+                raise
         if sr != 44100:
             output = resample(output, 44100, sr)
         output = output[:, :len(audio)]
@@ -420,8 +438,13 @@ class LoadSegment:
         from .materials import packet, images
         material = packet(plan, row, directory) if plan.get('materials_version') else {}
         pictures = images(material) if material else (None,)*6
+        from .storage import comfy_output
+        try:
+            rel_project = directory.resolve().relative_to(comfy_output(data_root()).resolve()).as_posix()
+        except ValueError:
+            rel_project = f"{MV_PREFIX}/projects/{project_id}"
         return (*outputs, row["generation_frames"],
-                f"{MV_PREFIX}/projects/{project_id}/takes/seg_{segment_index:04d}", material,
+                f"{rel_project}/takes/seg_{segment_index:04d}", material,
                 *pictures, str(row.get("final_prompt") or ""), 24.0)
 
 

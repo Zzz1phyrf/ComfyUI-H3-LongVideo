@@ -31,11 +31,37 @@ def project_path(root, project_id):
     return root/project_id
 
 
+def _relocate_portable_path(root, raw):
+    """Map moved portable-ComfyUI absolute paths back into the active root safely."""
+    if not raw.is_absolute() or ".." in raw.parts:
+        return None
+    parts = raw.parts
+    candidates = []
+    if re.fullmatch(r"[0-9a-f]{32}", root.name):
+        for i in range(len(parts) - 2):
+            if parts[i] == "projects" and parts[i + 1] == root.name:
+                candidates.append(root.joinpath(*parts[i + 2:]))
+    else:
+        for i, part in enumerate(parts):
+            if part in ("H3LongVideo", "H3TalkingRH"):
+                candidates.append(root.joinpath(*parts[i:]))
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved.is_relative_to(root) and resolved.exists():
+            return resolved
+    return None
+
+
 def inside(root, path):
-    root, path = Path(root).resolve(), Path(path).resolve()
-    if not path.is_relative_to(root):
-        raise ValueError("文件不属于当前项目。")
-    return path
+    root = Path(root).resolve()
+    raw = Path(path)
+    resolved = raw.resolve()
+    if resolved.is_relative_to(root):
+        return resolved
+    relocated = _relocate_portable_path(root, raw)
+    if relocated is not None:
+        return relocated
+    raise ValueError("文件不属于当前项目。")
 
 
 REFERENCE_MIRROR_ROOT = "H3LV"

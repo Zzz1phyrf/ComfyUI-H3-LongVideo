@@ -41,10 +41,18 @@ def project_plans(projects):
 
 
 def final_file(projects, path):
-    path = Path(path).resolve()
-    if not any(path.is_relative_to(root.parent/'final_videos') for root in project_roots(projects)):
-        raise ValueError('成片文件不属于此插件的保存目录。')
-    return path
+    raw = Path(path)
+    resolved = raw.resolve()
+    roots = project_roots(projects)
+    if any(resolved.is_relative_to(root.parent/'final_videos') for root in roots):
+        return resolved
+    if raw.is_absolute() and '..' not in raw.parts and raw.parent.name == 'final_videos' and raw.name:
+        for root in roots:
+            folder = (root.parent/'final_videos').resolve()
+            candidate = (folder/raw.name).resolve()
+            if candidate.is_relative_to(folder) and candidate.is_file():
+                return candidate
+    raise ValueError('成片文件不属于此插件的保存目录。')
 
 
 def comfy_output(projects):

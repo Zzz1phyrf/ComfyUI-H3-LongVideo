@@ -7,10 +7,11 @@ from . import flat,project,runner
 
 
 def compatible(previous,current):
-    """Canvas choices may change; backend, audio clock and project inputs must match."""
+    """Canvas choices and sampler seed may change; backend, audio clock and project inputs must match."""
     if previous.get('backend')!='local' or current.get('backend')!='local':return False
     if not previous.get('canvas') or not current.get('canvas'):return False
-    return {k:v for k,v in previous.items() if k!='canvas'}=={k:v for k,v in current.items() if k!='canvas'}
+    return ({k:v for k,v in previous.items() if k not in ('canvas','seed')}
+            == {k:v for k,v in current.items() if k not in ('canvas','seed')})
 
 
 def update(root,pid,config,input_fingerprint,expected_fingerprint):

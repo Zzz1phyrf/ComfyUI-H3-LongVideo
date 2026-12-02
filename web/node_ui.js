@@ -22,7 +22,10 @@ export function alignProjectNode(node) {
   buttons.sort((a,b)=>actions.indexOf(a.name)-actions.indexOf(b.name));
   const progress=(node.widgets || []).filter(w=>w.type==='h3talk-progress');
   const tail=new Set([...buttons,...progress]);
-  if(node.widgets)node.widgets=[...node.widgets.filter(w=>!tail.has(w)),...buttons,...progress];
+  if(node.widgets){
+    const ordered=[...node.widgets.filter(w=>!tail.has(w)),...buttons,...progress];
+    node.widgets.splice(0,node.widgets.length,...ordered);
+  }
   syncHiddenWidgetConnections(node);
   const computed=node.computeSize?.();
   if(computed)node.setSize?.([Math.max(420,node.size?.[0] || 0,computed[0]),computed[1]]);
@@ -35,9 +38,71 @@ export function projectLabel(project, fallback) {
   return [project.name, date, project.duration.toFixed(2) + "秒", project.count + "段"].join(" · ");
 }
 
+function promptProjectName(current) {
+  const doc = typeof document !== "undefined" ? document : null;
+  if (!doc?.body?.append || typeof doc.createElement !== "function") {
+    return Promise.resolve(typeof window !== "undefined" && typeof window.prompt === "function"
+      ? window.prompt("项目名称（最多 80 个字符，留空恢复默认显示）", current)
+      : null);
+  }
+  return new Promise(resolve => {
+    const shade = doc.createElement("div");
+    shade.className = "h3lv-shade h3lv-settings-shade";
+    shade.style.zIndex = "10030";
+    const panel = doc.createElement("div");
+    panel.className = "h3lv-settings-panel h3lv-confirm-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    const heading = doc.createElement("h2");
+    heading.textContent = "重命名项目";
+    const help = doc.createElement("p");
+    help.className = "h3lv-help";
+    help.textContent = "最多 80 个字符，留空恢复默认日期显示。";
+    const input = doc.createElement("input");
+    input.type = "text";
+    input.maxLength = 80;
+    input.value = current || "";
+    input.placeholder = "输入项目名称";
+    input.setAttribute("aria-label", "项目名称");
+    input.style.width = "100%";
+    const actions = doc.createElement("div");
+    actions.className = "h3lv-actions";
+    const cancel = doc.createElement("button");
+    cancel.type = "button";
+    cancel.className = "h3lv-button";
+    cancel.textContent = "取消";
+    const confirm = doc.createElement("button");
+    confirm.type = "button";
+    confirm.className = "h3lv-button primary";
+    confirm.textContent = "保存名称";
+    actions.append(cancel, confirm);
+    panel.append(heading, help, input, actions);
+    shade.append(panel);
+    doc.body.append(shade);
+    let done = false;
+    const win = typeof window !== "undefined" ? window : null;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      win?.removeEventListener?.("keydown", onKeyDown);
+      shade.remove();
+      resolve(value);
+    };
+    const onKeyDown = event => {
+      if (event.key === "Escape") { event.preventDefault?.(); finish(null); }
+      else if (event.key === "Enter" && event.target === input) { event.preventDefault?.(); finish(input.value); }
+    };
+    cancel.onclick = () => finish(null);
+    confirm.onclick = () => finish(input.value);
+    shade.onclick = event => { if (event.target === shade) finish(null); };
+    win?.addEventListener?.("keydown", onKeyDown);
+    queueMicrotask(() => { input.focus?.(); input.select?.(); });
+  });
+}
+
 export async function renameProject(project, basePath, request) {
   if (!project) return false;
-  const value = window.prompt("项目名称（最多 80 个字符，留空恢复默认显示）", project.name || "");
+  const value = await promptProjectName(project.name || "");
   if (value === null || value.trim() === (project.name || "")) return false;
   const result = await request(basePath + "/project/" + encodeURIComponent(project.id) + "/rename", {name:value.trim()});
   project.name = result.name;

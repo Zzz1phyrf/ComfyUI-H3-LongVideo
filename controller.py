@@ -397,6 +397,16 @@ def restore_unsubmitted_take(row):
         row["needs_regeneration"] = True
 
 
+def _write_snapshot(path, snapshot):
+    path = Path(path)
+    temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 async def execute_project(root, project_id, server):
     import execution
     import folder_paths
@@ -406,7 +416,7 @@ async def execute_project(root, project_id, server):
         directory = project_path(root, project_id)
         snapshot_file = directory/"state"/"queue_snapshot.json"
         snapshot = normalize_output_contract(json.loads(snapshot_file.read_text(encoding="utf-8")))
-        snapshot_file.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        _write_snapshot(snapshot_file, snapshot)
         initial_plan = read_plan(root, project_id)
         remote = snapshot.get("backend") == "runninghub"
         if remote:
@@ -693,7 +703,7 @@ def start(root, project_id, payload, server):
                 current_snapshot["generation_graph_fingerprint"] = \
                     generation_graph_fingerprint(current_snapshot)
             snapshot = current_snapshot
-            snapshot_file.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+            _write_snapshot(snapshot_file, snapshot)
         elif not snapshot_file.is_file():
             raise ValueError("缺少原工作流快照，无法安全继续。")
         else:
@@ -704,7 +714,7 @@ def start(root, project_id, payload, server):
             client_id = str(payload.get("client_id") or "").strip()
             if client_id and snapshot.get("client_id") != client_id:
                 snapshot["client_id"] = client_id
-            snapshot_file.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+            _write_snapshot(snapshot_file, snapshot)
         if only_segment is None:
             plan.pop("run_only_segment", None)
         else:
@@ -828,64 +838,69 @@ def assemble(root, project_id):
     cache = directory / "cache"
     cache.mkdir(exist_ok=True)
     size, clips = None, []
-    for row in plan["segments"]:
-        job = row.get("job", {})
-        if job.get("status") != "completed":
-            raise ValueError("仍有片段未完成，暂不能合并。")
-        path = inside(directory, job["video"])
-        info = probe_video(path)
-        dimensions = (info["width"], info["height"])
-        if size and dimensions != size:
-            raise ValueError("片段分辨率不一致，请检查工作流。")
-        size = dimensions
-        rate = info["r_frame_rate"].split("/")
-        fps = float(rate[0])/float(rate[1])
-        edit_start = int(job.get("edit_start_frame", 0))
-        if edit_start < 0 or abs(fps-24) > .001 or int(info["nb_read_frames"]) < row["edit_frames"] + edit_start:
-            raise ValueError("片段必须为 24fps 且有足够帧数，不能靠补帧掩盖缺失内容。")
-        stat = path.stat()
-        cache_key = hashlib.sha256(json.dumps({
-            "path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-            "edit_frames": row["edit_frames"], **({"edit_start_frame": edit_start} if edit_start else {}),
-            "width": dimensions[0], "height": dimensions[1],
-            "fps": 24, "codec": "libx264-crf18-yuv420p-v1",
-        }, sort_keys=True).encode()).hexdigest()[:16]
-        normalized = cache/f"{row['index']:04d}_{cache_key}.mp4"
-        if not normalized.is_file():
-            temporary = cache/f".{normalized.stem}-{uuid.uuid4().hex}.tmp.mp4"
-            # Normalize timestamps, packet duration and frame count once per take.
-            # Later assemblies reuse this clip without re-encoding it.
-            command([ffmpeg, "-v", "error", "-n", "-i", str(path), "-an", "-vf",
-                     (f"trim=start_frame={edit_start}:end_frame={edit_start+row['edit_frames']},setpts=N/(24*TB)" if edit_start
-                      else f"trim=end_frame={row['edit_frames']},setpts=N/(24*TB)"), "-r", "24", "-fps_mode", "cfr",
-                     "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-                     "-video_track_timescale", "24000", "-movie_timescale", "24000", str(temporary)])
-            temporary.replace(normalized)
-        linked = work/f"{row['index']:04d}.mp4"
-        try:
-            os.link(normalized, linked)
-        except OSError:
-            shutil.copyfile(normalized, linked)
-        clips.append(linked)
-    listing = work/"concat.txt"
-    # Use safe relative generated names, never user-supplied concat directives.
-    listing.write_text("\n".join(f"file '{p.name}'" for p in clips), encoding="utf-8")
-    temporary_final = work/"final.mp4"
-    command([ffmpeg, "-v", "error", "-n", "-f", "concat", "-safe", "1", "-i", str(listing),
-             "-i", str(audio_file(directory, "source.wav")), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-             "-c:a", "aac", "-b:a", "320k", "-t", f"{plan['duration']:.9f}",
-             "-video_track_timescale", "24000", "-movie_timescale", "24000", "-movflags", "+faststart", str(temporary_final)])
-    created = time.localtime(float(plan.get("created") or time.time()))
-    stamp = time.strftime("%Y%m%d_%H%M%S", created)
-    mode = "speaking" if plan.get("mode") == "speaking" else "singing"
-    final_directory = Path(root).resolve().parent / "final_videos"
-    final_directory.mkdir(parents=True, exist_ok=True)
-    stem = f"{stamp}_{mode}_{project_id[:8]}"
-    final = final_directory/f"{stem}.mp4"
-    version = 2
-    while final.exists():
-        final = final_directory/f"{stem}_v{version}.mp4"
-        version += 1
-    os.replace(temporary_final, final)
-    shutil.rmtree(work, ignore_errors=True)
-    return str(final)
+    try:
+        for row in plan["segments"]:
+            job = row.get("job", {})
+            if job.get("status") != "completed":
+                raise ValueError("仍有片段未完成，暂不能合并。")
+            path = inside(directory, job["video"])
+            info = probe_video(path)
+            dimensions = (info["width"], info["height"])
+            if size and dimensions != size:
+                raise ValueError("片段分辨率不一致，请检查工作流。")
+            size = dimensions
+            rate = info["r_frame_rate"].split("/")
+            fps = float(rate[0])/float(rate[1])
+            edit_start = int(job.get("edit_start_frame", 0))
+            if edit_start < 0 or abs(fps-24) > .001 or int(info["nb_read_frames"]) < row["edit_frames"] + edit_start:
+                raise ValueError("片段必须为 24fps 且有足够帧数，不能靠补帧掩盖缺失内容。")
+            stat = path.stat()
+            cache_key = hashlib.sha256(json.dumps({
+                "path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                "edit_frames": row["edit_frames"], **({"edit_start_frame": edit_start} if edit_start else {}),
+                "width": dimensions[0], "height": dimensions[1],
+                "fps": 24, "codec": "libx264-crf18-yuv420p-v1",
+            }, sort_keys=True).encode()).hexdigest()[:16]
+            normalized = cache/f"{row['index']:04d}_{cache_key}.mp4"
+            if not normalized.is_file():
+                temporary = cache/f".{normalized.stem}-{uuid.uuid4().hex}.tmp.mp4"
+                try:
+                    # Normalize timestamps, packet duration and frame count once per take.
+                    # Later assemblies reuse this clip without re-encoding it.
+                    command([ffmpeg, "-v", "error", "-n", "-i", str(path), "-an", "-vf",
+                             (f"trim=start_frame={edit_start}:end_frame={edit_start+row['edit_frames']},setpts=N/(24*TB)" if edit_start
+                              else f"trim=end_frame={row['edit_frames']},setpts=N/(24*TB)"), "-r", "24", "-fps_mode", "cfr",
+                             "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                             "-video_track_timescale", "24000", "-movie_timescale", "24000", str(temporary)])
+                    temporary.replace(normalized)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            linked = work/f"{row['index']:04d}.mp4"
+            try:
+                os.link(normalized, linked)
+            except OSError:
+                shutil.copyfile(normalized, linked)
+            clips.append(linked)
+        listing = work/"concat.txt"
+        # Use safe relative generated names, never user-supplied concat directives.
+        listing.write_text("\n".join(f"file '{p.name}'" for p in clips), encoding="utf-8")
+        temporary_final = work/"final.mp4"
+        command([ffmpeg, "-v", "error", "-n", "-f", "concat", "-safe", "1", "-i", str(listing),
+                 "-i", str(audio_file(directory, "source.wav")), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                 "-c:a", "aac", "-b:a", "320k", "-t", f"{plan['duration']:.9f}",
+                 "-video_track_timescale", "24000", "-movie_timescale", "24000", "-movflags", "+faststart", str(temporary_final)])
+        created = time.localtime(float(plan.get("created") or time.time()))
+        stamp = time.strftime("%Y%m%d_%H%M%S", created)
+        mode = "speaking" if plan.get("mode") == "speaking" else "singing"
+        final_directory = Path(root).resolve().parent / "final_videos"
+        final_directory.mkdir(parents=True, exist_ok=True)
+        stem = f"{stamp}_{mode}_{project_id[:8]}"
+        final = final_directory/f"{stem}.mp4"
+        version = 2
+        while final.exists():
+            final = final_directory/f"{stem}_v{version}.mp4"
+            version += 1
+        os.replace(temporary_final, final)
+        return str(final)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

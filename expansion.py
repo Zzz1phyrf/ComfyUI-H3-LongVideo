@@ -5,6 +5,7 @@ import ipaddress
 from http.client import HTTPException
 import io
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -14,9 +15,12 @@ import uuid
 import weakref
 import time
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 from .diagnostics import logged
+
+_DEFAULT_URLOPEN = urlopen
+_DIRECT_OPENER = build_opener(ProxyHandler({}))
 
 HEADINGS = ('subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music')
 SHOT_LABEL_RE = re.compile(
@@ -37,7 +41,7 @@ Keep the result to one continuous shot. Write [Shot 1] exactly once, immediately
 GUARD += '\nThe final sentence of detailed_description must explicitly state: Every frame stays free of added subtitles, captions, lyrics, watermarks and graphic overlays. Do not transcribe writing visible in the reference backgrounds. Set BOTH sound sections to the literal N/A; do not invent ambient sounds, audio recording qualities, reverberation or additional music. Use literal field labels with ASCII colons, exactly as this template:\n' + '\n\n'.join(name + (':\nN/A' if name in ('overall_soundscape', 'non_diegetic_music') else ':\n...') for name in HEADINGS)
 EXPAND_LOCK = threading.Lock()
 CACHE_LOCKS = weakref.WeakValueDictionary()
-SETTINGS_LOCK = threading.Lock()
+SETTINGS_LOCK = threading.RLock()
 HTTP_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"))
 
@@ -76,17 +80,18 @@ class InvalidSettings(ValueError):
 
 
 def settings():
-    p = settings_path()
-    if not p.exists():
-        return {}
-    try:
-        value = json.loads(p.read_text(encoding='utf-8-sig'))
-        if not isinstance(value, dict) or not isinstance(value.get('base_url',''), str) or not isinstance(value.get('api_key',''),str):
-            raise ValueError
-        api_options(value)
-    except (ValueError, TypeError):
-        raise InvalidSettings("扩写 API 配置文件损坏，请重新填写地址和密钥并保存。") from None
-    return value
+    with SETTINGS_LOCK:
+        p = settings_path()
+        if not p.exists():
+            return {}
+        try:
+            value = json.loads(p.read_text(encoding='utf-8-sig'))
+            if not isinstance(value, dict) or not isinstance(value.get('base_url',''), str) or not isinstance(value.get('api_key',''),str):
+                raise ValueError
+            api_options(value)
+        except (ValueError, TypeError):
+            raise InvalidSettings("扩写 API 配置文件损坏，请重新填写地址和密钥并保存。") from None
+        return value
 
 
 def public_settings():
@@ -129,16 +134,20 @@ def internal_http_host(host):
         valid = all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)
         return bool(valid and (host.endswith(('.local', '.internal')) or
                     (len(labels) == 1 and not re.fullmatch(r'(?:[0-9]+|0x[0-9a-f]+)', host))))
-    return (address.is_loopback or address.is_link_local or host == '0.0.0.0'
+    return (address.is_loopback or host == '0.0.0.0'
             or any(address in network for network in HTTP_NETWORKS))
 
 
 def save_settings(base_url, api_key=None, **options):
     url = str(base_url).strip().rstrip('/')
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError('API 主机或端口无效。') from None
     if parts.scheme not in ('https', 'http') or not parts.netloc or parts.username or parts.password or parts.query or parts.fragment:
         raise ValueError('请填写有效的 API 基础地址，不要在地址中包含密钥。')
-    if not parts.hostname or parts.port == 0:
+    if not parts.hostname or port == 0:
         raise ValueError('API 主机或端口无效。')
     if parts.scheme == 'http' and not internal_http_host(parts.hostname):
         raise ValueError('公网 API 必须使用 HTTPS；本机和内网地址可使用 HTTP。')
@@ -156,7 +165,10 @@ def save_settings(base_url, api_key=None, **options):
         p = settings_path(); p.parent.mkdir(parents=True, exist_ok=True)
         temp = p.with_name(f'.{p.name}-{uuid.uuid4().hex}.tmp')
         try:
-            temp.write_text(json.dumps(c), encoding='utf-8'); temp.replace(p)
+            temp.write_text(json.dumps(c), encoding='utf-8')
+            if os.name != 'nt':
+                os.chmod(temp, 0o600)
+            temp.replace(p)
         finally:
             temp.unlink(missing_ok=True)
     return public_settings()
@@ -279,7 +291,9 @@ def call(path, payload=None):
     def context(): return f"等待超时设置 {options['timeout_seconds']:g}s，已耗时 {time.monotonic()-started:.1f}s"
 
     try:
-        with urlopen(req, timeout=options['timeout_seconds']) as response: return read_response(response, c)
+        host = (urlsplit(req.full_url).hostname or '').lower()
+        open_fn = _DIRECT_OPENER.open if (urlopen is _DEFAULT_URLOPEN and internal_http_host(host)) else urlopen
+        with open_fn(req, timeout=options['timeout_seconds']) as response: return read_response(response, c)
     except HTTPError as error:
         detail = ''
         try:

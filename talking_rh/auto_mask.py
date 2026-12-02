@@ -33,7 +33,7 @@ def segment(image, model):
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
     except ImportError as exc:
-        raise ValueError('自动人物活动范围需要mediapipe，请用ComfyUI的Python安装本插件requirements.txt。') from exc
+        raise ValueError('恢复旧版自动人物遮罩项目需要可选依赖 mediapipe，请用 ComfyUI 的 Python 执行：pip install "mediapipe>=0.10.31,<0.11"。') from exc
     options = vision.ImageSegmenterOptions(
         base_options=BaseOptions(model_asset_buffer=Path(model).read_bytes(), delegate=BaseOptions.Delegate.CPU),
         running_mode=vision.RunningMode.IMAGE, output_category_mask=True, output_confidence_masks=False)

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import {projectLabel, renameProject} from '../web/node_ui.js';
+import {alignProjectNode, projectLabel, renameProject} from '../web/node_ui.js';
+import {captureReference} from '../web/reference_sync.js';
 import {insertImageMention, mentionedImageNumbers, remapImageMentions} from '../web/material_mentions.js';
 import {shotRequestText} from '../web/shot_request.js';
 
@@ -190,4 +191,62 @@ test('a rejected rename is visible above the open project manager',async()=>{
   assert.deepEqual(reports,[error]);assert.equal(shade.isConnected,true);assert.equal(rename.disabled,false);
   await find(shade,n=>n.textContent==='关闭').onclick();
   assert.equal(await manager,null);
+});
+
+test('renameProject works via DOM modal when window.prompt is unavailable (ComfyUI Desktop)',async()=>{
+  const {document,find}=dom();
+  const originalDoc=globalThis.document,originalWin=globalThis.window;
+  const item={id:'desktop1',created:100,duration:10,count:2},calls=[];
+  try {
+    globalThis.document=document;
+    globalThis.window={addEventListener(){},removeEventListener(){}};
+    const request=async (url,body)=>{calls.push([url,body]);return body;};
+    const pending=renameProject(item,'/h3lv',request);
+    const shade=document.body.children[0];
+    const input=find(shade,n=>n.tag==='input');
+    input.value='  桌面版作品  ';
+    find(shade,n=>n.textContent==='保存名称').onclick();
+    assert.equal(await pending,true);
+    assert.equal(item.name,'桌面版作品');
+    assert.deepEqual(calls,[['/h3lv/project/desktop1/rename',{name:'桌面版作品'}]]);
+    assert.equal(shade.isConnected,false);
+  } finally {
+    if(originalDoc===undefined)delete globalThis.document;else globalThis.document=originalDoc;
+    if(originalWin===undefined)delete globalThis.window;else globalThis.window=originalWin;
+  }
+});
+
+test('alignProjectNode mutates node.widgets in place for Vue frontend compatibility',()=>{
+  const widgets=[{name:'backend',value:'本地'},{name:'打开分段与生成控制',type:'button'},{name:'other',type:'combo'}];
+  const node={comfyClass:'H3LVUnified',widgets,inputs:[],size:[420,200]};
+  alignProjectNode(node);
+  assert.equal(node.widgets,widgets);
+  assert.deepEqual(node.widgets.map(w=>w.name),['backend','other','打开分段与生成控制']);
+});
+
+test('captureReference fails fast on execution_success without executed output and cancels queued job',async()=>{
+  const listeners=new Map(),deleted=[];
+  const api={
+    addEventListener(name,fn){(listeners.get(name) || listeners.set(name,new Set()).get(name)).add(fn);},
+    removeEventListener(name,fn){listeners.get(name)?.delete(fn);},
+    async queuePrompt(){return {prompt_id:'p-empty'};},
+    async fetchApi(path,init){deleted.push([path,JSON.parse(init.body)]);return {ok:true};},
+  };
+  const promise=captureReference(api,{id:'cap-1',snapshot:{}},{timeoutMs:5000});
+  await new Promise(resolve=>setImmediate(resolve));
+  for(const fn of [...(listeners.get('execution_success') || [])])fn({detail:{prompt_id:'p-empty'}});
+  await assert.rejects(promise,/读取参考图未产出图片/);
+
+  const controller=new AbortController();
+  const promise2=captureReference(api,{id:'cap-2',snapshot:{}},{timeoutMs:5000,signal:controller.signal});
+  await new Promise(resolve=>setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(promise2,/已取消读取参考图/);
+  assert.deepEqual(deleted,[['/queue',{delete:['p-empty']}]]);
+});
+
+test('talking panel html exposes clear-unknown control and accurate initial reference toggle',()=>{
+  const html=source('talking_panel.html');
+  assert.ok(html.includes('id="clear-unknown"'));
+  assert.ok(html.includes('<span class="h3lv-default-materials-toggle">收起</span>'));
 });

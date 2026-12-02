@@ -19,7 +19,7 @@ RH 模式需要本地工作流涉及的节点定义，但不在本地加载 H3 �
 git clone https://github.com/Zzz1phyrf/ComfyUI-H3-LongVideo.git
 ```
 
-示例模型名是参考，必须选择自己环境已有的权重。MV 使用 SelfLift-Avatar、ComfyUI-KJNodes 和 ComfyUI-YCNodes-MiniMax-H3 等画布节点；口播使用 ComfyUI 原生 H3 与标准 K 条件链。示例工作流中的 Power Lora Loader 需要安装 `rgthree-comfy`。MV Prompt Expander 默认使用视觉扩写，需配置自己的扩写 API。提取人声还需要与 PyTorch 版本匹配的 `torchaudio`；首次运行可能下载人声分离和语音识别模型。
+示例模型名是参考，必须选择自己环境已有的权重。MV 使用 SelfLift-Avatar、ComfyUI-KJNodes 和 ComfyUI-YCNodes-MiniMax-H3 等画布节点；口播使用 ComfyUI 原生 H3、标准 K 条件链及 ComfyUI-KJNodes 低显存节点。两份示例工作流中的大标题标签（以及若替换使用 Power Lora Loader）需要安装 `rgthree-comfy`。MV Prompt Expander 默认使用视觉扩写，需配置自己的扩写 API。提取人声还需要与 PyTorch 版本匹配的 `torchaudio`；首次运行可能下载人声分离和语音识别模型。旧版自动人物遮罩项目如需恢复，再额外安装可选依赖 `mediapipe>=0.10.31,<0.11`。
 
 ## 使用
 

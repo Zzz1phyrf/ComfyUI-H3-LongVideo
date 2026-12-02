@@ -45,7 +45,12 @@ export function captureReference(api,branch,{timeoutMs=300000,signal}={}) {
     }
     function listen(name,fn){api.addEventListener(name,fn);listeners.push([name,fn]);}
     const timer=setTimeout(()=>finish(new Error('读取参考图超时，未开始视频生成。请等待当前队列完成后再试。')),timeoutMs);
-    const cancel=()=>finish(new Error('已取消读取参考图，未开始视频生成。'));
+    const cancel=()=>{
+      if(promptId && typeof api.fetchApi==='function') {
+        void api.fetchApi('/queue',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({delete:[promptId]})}).catch(()=>{});
+      }
+      finish(new Error('已取消读取参考图，未开始视频生成。'));
+    };
     signal?.addEventListener('abort',cancel,{once:true});
     if(signal?.aborted){cancel();return;}
     listen('executed',event=>{
@@ -61,6 +66,12 @@ export function captureReference(api,branch,{timeoutMs=300000,signal}={}) {
       if(data.prompt_id===promptId)finish(new Error('读取参考图失败：'+(data.exception_message || '图片执行已中断')));
     }
     listen('execution_error',failed);listen('execution_interrupted',failed);
+    listen('execution_success',event=>{
+      const data=event.detail || {};
+      if(promptId && data.prompt_id===promptId && !done) {
+        finish(new Error('读取参考图未产出图片（上游节点可能被跳过或未输出图像）。'));
+      }
+    });
     Promise.resolve().then(()=>done?null:api.queuePrompt(0,branch.snapshot,{partialExecutionTargets:[branch.id]})).then(result=>{
       promptId=result?.prompt_id;
       if(!promptId && !done)return finish(new Error('参考图任务没有返回执行编号。'));

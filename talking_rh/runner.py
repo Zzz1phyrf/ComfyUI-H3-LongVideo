@@ -14,7 +14,7 @@ from ..diagnostics import logged, record_error, record_event, redact, configured
 from ..core import LOCK, audio_file, inside, project_path, read_plan, write_plan
 from .graph import build
 from .project import operation_lock, digest, output_size, fingerprint, latent_frames, verify_assets, reference_assets, unmasked, verify_saved_job, condition_audio
-from .remote import Client, Rejected
+from .remote import Client, Rejected, TransientRemoteError
 from .canvas import output_ids
 from . import overlap, continuity
 from ..controller import InvalidMediaError
@@ -225,8 +225,17 @@ def run_project(root,pid,client,*,validate=validate_outputs,assemble=None,sleep=
         graph = json.loads((folder/'submitted_graph.json').read_text(encoding='utf-8'))
         began = time.monotonic()
         report(root,pid,'querying',index)
+        transient_failures = 0
         while True:
-            result = client.query(job['task_id'])
+            try:
+                result = client.query(job['task_id'])
+                transient_failures = 0
+            except TransientRemoteError:
+                transient_failures += 1
+                if transient_failures >= 3 or time.monotonic()-began > 5400:
+                    raise
+                sleep(15)
+                continue
             status = result.get('status')
             if status=='SUCCESS':
                 job['provider_status']='SUCCESS'

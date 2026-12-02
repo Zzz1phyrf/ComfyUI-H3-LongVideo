@@ -26,7 +26,9 @@ async function request(path, body) {
   const response = await api.fetchApi(path, body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   });
-  const result = await response.json();
+  let result;
+  try { result = await response.json(); }
+  catch { throw new Error(`请求失败（HTTP ${response.status}）：服务返回了非 JSON 响应。`); }
   if (!response.ok) {
     const error = new Error(result.error || JSON.stringify(result));
     error.diagnostic = result.error_info;
@@ -847,6 +849,7 @@ async function openReview(owner) {
     });
   }
   function moveBoundary(index, proposed) {
+    if (typeof busy === "function" && busy(plan)) return;
     const start = index === 0 ? 0 : Number(rows[index-1].end.value);
     const nextEnd = Number(rows[index+1].end.value);
     const {min: lower, max: upper} = cutRange(start, nextEnd, plan.max_seconds);
@@ -894,6 +897,7 @@ async function openReview(owner) {
       element("span", segmentStatus(row), summary, needsReplacement(row) ? "h3lv-chip risk" : "h3lv-chip neutral");
       card.ontoggle = () => {
         if (!card.open) return;
+        if (segmentAudio.preload !== "metadata") segmentAudio.preload = "metadata";
         details.forEach(other => { if (other !== card) other.open = false; });
         updateSelected(row.index);
       };
@@ -925,7 +929,7 @@ async function openReview(owner) {
       const editFrames = element("span", `${row.edit_frames} 剪辑帧`, metrics);
       const end = document.createElement("input");
       end.type = "number"; end.step = ".01"; end.value = row.end;
-      end.disabled = row.index === plan.segments.length-1;
+      end.disabled = row.index === plan.segments.length-1 || busy(plan);
       const range = cutRange(row.start, plan.segments[row.index+1]?.end ?? row.end, plan.max_seconds);
       end.min = range.min; end.max = range.max;
       end.oninput = () => {
@@ -936,7 +940,7 @@ async function openReview(owner) {
       element("p", "本段原曲试听（包含伴奏、前奏和间奏，可拖动进度条）", inner, "h3lv-audio-label");
       const segmentAudio = element("audio", undefined, inner, "h3lv-segment-audio");
       segmentAudio.controls = true;
-      segmentAudio.preload = "metadata";
+      segmentAudio.preload = "none";
       segmentAudio.src = api.apiURL(endpoint(`/audio?index=${row.index}&revision=${plan.revision}`));
       let note, rowRefs, renderReferences, materialControls, visualTypeSelect, shotIntent;
       if (plan.materials_version) {
@@ -1308,32 +1312,43 @@ async function openReview(owner) {
   const runButton = actionButton(controls, "开始 / 继续生成", async () => {
     if (dirty) throw new Error("请先保存修改并重新确认。");
     if (!plan?.approved) throw new Error("请先确认分段。");
+    const restoreStatus = () => {
+      if (!plan) return;
+      status.textContent = `${statusText(plan)} · ${plan.generation_backend === "runninghub" ? "RunningHub" : "本地"}`;
+      canvasProgress(owner, canvasProgressText(plan));
+    };
     status.textContent='正在准备提交请求，尚未确认生成任务接收';
     canvasProgress(owner,status.textContent);
-    const payload = await buildGenerationPayload();
-    const failedIndex = plan.segments.findIndex(row => row.job?.status === "failed");
-    if (failedIndex >= 0) {
-      const failedRow = plan.segments[failedIndex];
-      const failureReason = String(failedRow.job?.error || "上一次任务被停止，或节点没有生成可用视频。");
-      const decision = await confirmDialog({
-        title: `第 ${failedIndex + 1} 段上次没有生成完成`,
-        message: `原因：${failureReason}\n\n将重新生成第 ${failedIndex + 1} 段；成功后自动继续后续分段。`,
-        confirmText: `重跑第 ${failedIndex + 1} 段并继续`,
-        secondaryText: "重新分析分段",
-      });
-      if (decision === "secondary") {
-        await reanalyzeProject(owner, {ask: false});
-        return;
+    try {
+      const payload = await buildGenerationPayload();
+      const failedIndex = plan.segments.findIndex(row => row.job?.status === "failed");
+      if (failedIndex >= 0) {
+        const failedRow = plan.segments[failedIndex];
+        const failureReason = String(failedRow.job?.error || "上一次任务被停止，或节点没有生成可用视频。");
+        const decision = await confirmDialog({
+          title: `第 ${failedIndex + 1} 段上次没有生成完成`,
+          message: `原因：${failureReason}\n\n将重新生成第 ${failedIndex + 1} 段；成功后自动继续后续分段。`,
+          confirmText: `重跑第 ${failedIndex + 1} 段并继续`,
+          secondaryText: "重新分析分段",
+        });
+        if (decision === "secondary") {
+          restoreStatus();
+          await reanalyzeProject(owner, {ask: false});
+          return;
+        }
+        if (!decision) { restoreStatus(); return; }
+        const audioMode = payload.prompt[payload.loader_id].inputs.audio_processing;
+        await request(endpoint("/retry"), {index:failedIndex, ...(audioMode ? {audio_processing:audioMode} : {})});
+        payload.replace_snapshot = true;
       }
-      if (!decision) return;
-      const audioMode = payload.prompt[payload.loader_id].inputs.audio_processing;
-      await request(endpoint("/retry"), {index:failedIndex, ...(audioMode ? {audio_processing:audioMode} : {})});
-      payload.replace_snapshot = true;
+      await request(endpoint("/run"), payload);
+      toast('生成请求已接收','执行进度可在分段审核面板查看。');
+      clearVideoNodePreview(payload.video_id);
+      await load();
+    } catch (error) {
+      restoreStatus();
+      throw error;
     }
-    await request(endpoint("/run"), payload);
-    toast('生成请求已接收','执行进度可在分段审核面板查看。');
-    clearVideoNodePreview(payload.video_id);
-    await load();
   }, "run");
   actionButton(controls, "当前段完成后暂停", async () => {
     await request(endpoint("/pause"), {}); await load();
@@ -1351,30 +1366,58 @@ async function openReview(owner) {
   actionButton(controls, "仅重新合并", async () => {
     status.textContent='已发出合并请求，正在等待处理结果；原成片保留。';
     canvasProgress(owner,status.textContent);
-    await request(endpoint("/assemble"), {}); await load();
+    try {
+      await request(endpoint("/assemble"), {});
+      await load();
+    } catch (error) {
+      if (plan) {
+        status.textContent = `${statusText(plan)} · ${plan.generation_backend === "runninghub" ? "RunningHub" : "本地"}`;
+        canvasProgress(owner, canvasProgressText(plan));
+      }
+      throw error;
+    }
   });
   actionButton(controls, "刷新状态", load);
-  select.onchange = () => {
+  select.onchange = async () => {
+    if (dirty && plan) {
+      const ok = await confirmDialog({
+        title: "切换项目并放弃未保存修改？",
+        message: "当前项目有尚未保存的切点或素材修改。继续切换将放弃这些未保存修改。",
+        confirmText: "放弃修改并切换",
+        confirmClass: "stop",
+        tone: "warning",
+      });
+      if (!ok) { select.value = plan.id; return; }
+      dirty = false;
+    }
     selected = 0;
     load().catch(error => messageDialog({title: "项目加载失败", message: error.message, tone: "error"}));
   };
   try { await load(); }
   catch (error) { if (shade.isConnected) await initialError(error); return; }
   if (!shade.isConnected) { canvas.disposeTimeline?.(); return; }
+  let polling = false;
   const timer = setInterval(async () => {
     if (!shade.isConnected) { clearInterval(timer); canvas.disposeTimeline?.(); return; }
-    if (dirty || !plan || !["running", "pausing", "stopping", "merging"].includes(plan.run_status)) return;
+    if (polling || dirty || !plan || !["running", "pausing", "stopping", "merging"].includes(plan.run_status)) return;
+    const targetId = plan.id;
+    polling = true;
     try {
       const latest = await request(endpoint());
-      status.textContent = statusText(latest);
+      if (!shade.isConnected || dirty || !plan || plan.id !== targetId || select.value !== targetId) return;
+      status.textContent = `${statusText(latest)} · ${latest.generation_backend === "runninghub" ? "RunningHub" : "本地"}`;
       canvasProgress(owner,canvasProgressText(latest));
       segmentsBody.querySelectorAll('.h3lv-live-progress').forEach(item=>{
         item.textContent=busy(latest) && Number(item.dataset.index)===latest.progress?.index ? progressText(latest) : '';
       });
-      const oldDone = plan.segments.filter(row => row.job?.status === "completed").length;
-      const newDone = latest.segments.filter(row => row.job?.status === "completed").length;
+      const oldDone = plan.segments.filter(row => row.job?.status === "completed" && !needsReplacement(row)).length;
+      const newDone = latest.segments.filter(row => row.job?.status === "completed" && !needsReplacement(row)).length;
       if (latest.run_status !== plan.run_status || oldDone !== newDone) await load();
-    } catch (error) { status.textContent = error.message; }
+    } catch (error) {
+      if (shade.isConnected && plan?.id === targetId) status.textContent = error.message;
+    } finally {
+      polling = false;
+    }
   }, 2000);
 }
 
@@ -1448,7 +1491,7 @@ app.registerExtension({
     const originalQueuePrompt = app.queuePrompt.bind(app);
     app.queuePrompt = async function (number, batchCount = 1, options = {}) {
       const nodes = app.graph?._nodes || [];
-      const unified = nodes.filter(node => node.comfyClass === "H3LVUnified");
+      const unified = nodes.filter(node => node.comfyClass === "H3LVUnified" && (node.mode ?? 0) === 0);
       if (unified.length === 1) {
         const node = unified[0];
         const runAction = action => withUiLogging(action, {source: "h3lv", action: "运行工作流",
@@ -1467,10 +1510,11 @@ app.registerExtension({
           }
           return originalQueuePrompt.apply(this, arguments);
         }
-        const previousProject = String(node.properties?.h3lv_project || "").trim();
+        const projectWidget = node.widgets?.find(item => item.name === "project_id");
+        const previousProject = String(node.properties?.h3lv_project || projectWidget?.value || "").trim();
         if (previousProject) {
           try {
-            const plan = await request(`/h3lv/project/${previousProject}`);
+            const plan = await request(`/h3lv/project/${encodeURIComponent(previousProject)}`);
             if (plan.approved) {
               await runAction(() => startApprovedSequence(node, plan));
             } else {
@@ -1478,9 +1522,9 @@ app.registerExtension({
             }
             return;
           } catch (error) {
-            if (!String(error?.message || error).includes("项目文件不完整")) throw error;
+            const message = String(error?.message || error);
+            if (!message.includes("项目文件不完整") && !message.includes("项目编号无效")) throw error;
             node.properties = {...node.properties, h3lv_project: ""};
-            const projectWidget = node.widgets?.find(item => item.name === "project_id");
             if (projectWidget) projectWidget.value = "";
           }
         }

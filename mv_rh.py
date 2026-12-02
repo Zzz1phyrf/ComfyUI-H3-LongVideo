@@ -8,7 +8,7 @@ import time
 import uuid
 
 from .core import LOCK, fingerprint, inside, project_path, read_plan, write_plan
-from .talking_rh.remote import Client, Rejected, validate_config
+from .talking_rh.remote import Client, Rejected, TransientRemoteError, validate_config
 from .diagnostics import error_text
 from .storage import MV_PREFIX
 
@@ -88,11 +88,13 @@ def capture(payload):
 
 
 def node(graph, source, expected):
+    allowed = (expected,) if isinstance(expected, str) else tuple(expected)
+    label = '/'.join(allowed)
     if not isinstance(source, list) or len(source) != 2 or source[1] != 0:
-        raise ValueError('RH模板连接不符合MV协议：'+expected)
+        raise ValueError('RH模板连接不符合MV协议：'+label)
     key = str(source[0])
-    if graph.get(key, {}).get('class_type') != expected:
-        raise ValueError('RH模板缺少MV链路节点：'+expected)
+    if graph.get(key, {}).get('class_type') not in allowed:
+        raise ValueError('RH模板缺少MV链路节点：'+label)
     return key
 
 
@@ -122,7 +124,7 @@ def binding(graph, vocal_reference=True):
         raise ValueError('RH模板的人声参考与本段画面类型不一致。')
     if graph[zero]['inputs'].get('value') != 0:
         raise ValueError('RH模板必须保留分离人声的音频latent零噪声遮罩。')
-    decode = node(graph, graph[creator]['inputs'].get('images'), 'VAEDecode')
+    decode = node(graph, graph[creator]['inputs'].get('images'), ('VAEDecode', 'VAEDecodeTiled'))
     video = node(graph, graph[combined]['inputs'].get('video_latent'), 'LTXVSeparateAVLatent')
     negative = node(graph, graph[sampler]['inputs'].get('negative'), 'ConditioningZeroOut')
     if (graph[sampler]['inputs'].get('positive') != [reference,0]
@@ -274,13 +276,17 @@ def build_segment(root,pid,index,snapshot,client,folder,seed_row=None):
         sf.write(path,value['waveform'][0].numpy().T,value['sample_rate'],subtype='PCM_16')
         graph[mapping[key]]['inputs']['audio'] = client.upload(path)
     ref = graph[mapping['reference']]['inputs']
+    ref_image_sources = {str(v[0]) for k, v in ref.items()
+                         if k.startswith('ref_images.') and isinstance(v, list) and len(v) == 2}
     for name in list(ref):
         if name.startswith(('ref_images.', 'ref_audios.')):
             ref.pop(name)
     if material['visual_type'] == 'performance':
         ref['ref_audios.ref_audio_0'] = [mapping['vocals'],0]
+    referenced = {str(v[0]) for item in graph.values() for v in (item.get('inputs') or {}).values()
+                  if isinstance(v, list) and len(v) == 2}
     for key,value in list(graph.items()):
-        if value['class_type'] == 'LoadImage':
+        if value['class_type'] == 'LoadImage' and (key in ref_image_sources or key not in referenced):
             graph.pop(key)
     for i,path in enumerate(material['paths']):
         key = str(9010+i)
@@ -300,7 +306,7 @@ def build_segment(root,pid,index,snapshot,client,folder,seed_row=None):
 
 
 def validate_output(path,graph,row,mapping):
-    from .controller import command, probe_video
+    from .controller import command, display_input, probe_video
     info = probe_video(path)
     if info['r_frame_rate'] != '24/1' or int(info['nb_read_frames']) != row['generation_frames']:
         raise ValueError('RH原片的帧数或帧率与本段提交不一致。')
@@ -308,7 +314,8 @@ def validate_output(path,graph,row,mapping):
     try:
         actual = json.loads(metadata['format']['tags']['prompt'])
         if set(actual) != set(graph) or any(actual[k]['class_type'] != n['class_type'] or
-                any(actual[k]['inputs'].get(field) != value for field,value in n['inputs'].items())
+                any(field != 'filename_prefix' and not display_input(n['class_type'], field)
+                    and actual[k]['inputs'].get(field) != value for field,value in n['inputs'].items())
                 for k,n in graph.items()):
             raise ValueError
         # Existing paid tasks are checked against their immutable submission,
@@ -361,8 +368,17 @@ async def segment(root,pid,index,snapshot,client):
     began = time.monotonic()
     from .progress import report
     report(root,pid,'rh_received',index)
+    transient_failures = 0
     while True:
-        result = await asyncio.to_thread(client.query,job['task_id'])
+        try:
+            result = await asyncio.to_thread(client.query,job['task_id'])
+            transient_failures = 0
+        except TransientRemoteError:
+            transient_failures += 1
+            if transient_failures >= 3 or time.monotonic()-began > 5400:
+                raise
+            await asyncio.sleep(10)
+            continue
         status = result.get('status')
         if status in {'PENDING','QUEUED','RUNNING','STARTING'}:
             report(root,pid,'rh_running' if status == 'RUNNING' else 'rh_queued',index)

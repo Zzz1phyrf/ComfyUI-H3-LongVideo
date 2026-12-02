@@ -2,7 +2,7 @@
 import secrets
 
 SEED_FIELDS = {'SelfLiftAvatarH3Sampler':'seed', 'SamplerCustom':'noise_seed',
-               'KSampler':'seed', 'KSamplerAdvanced':'noise_seed'}
+               'RandomNoise':'noise_seed', 'KSampler':'seed', 'KSamplerAdvanced':'noise_seed'}
 
 
 def seed_values(graph, bound_seeds=None):

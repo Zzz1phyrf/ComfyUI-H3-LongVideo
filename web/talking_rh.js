@@ -11,7 +11,9 @@ const projectId=node=>node.widgets?.find(w=>w.name==='project_id')?.value;
 const validId=id=>/^[0-9a-f]{32}$/.test(id || '');
 async function request(path,body) {
   const response=await api.fetchApi(path,body===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const result=await response.json();
+  let result;
+  try { result=await response.json(); }
+  catch { const error=new Error(`请求失败（HTTP ${response.status}）：服务返回了非 JSON 响应。`); error.status=response.status; throw error; }
   if(!response.ok) {
     const error=new Error(result.error || '请求失败，请检查后台日志。');
     error.status=response.status;error.code=result.code;
@@ -376,6 +378,7 @@ app.registerExtension({
     if (app.__h3talkQueueGuardInstalled) return;
     app.__h3talkQueueGuardInstalled=true;
     const timer=setInterval(()=>{
+      if (typeof document !== 'undefined' && document.hidden) return;
       for(const node of app.graph?._nodes || []) if(['H3LVTalkingAvatar','H3LVTalkingRH'].includes(node.comfyClass))void refreshStatus(node);
     },2500);
     window.addEventListener('pagehide',()=>clearInterval(timer));
@@ -384,7 +387,7 @@ app.registerExtension({
     });
     const original=app.queuePrompt.bind(app);
     app.queuePrompt=async function(number,batchCount=1,options={}) {
-      const nodes=app.graph?._nodes || [];
+      const nodes=(app.graph?._nodes || []).filter(node=>(node.mode ?? 0)===0);
       const owners=nodes.filter(node=>["H3LVTalkingRH","H3LVTalkingAvatar"].includes(node.comfyClass));
       if (owners.length!==1 || nodes.some(node=>node.comfyClass==="H3LVUnified")) return original.apply(this,arguments);
       const owner=String(owners[0].id);

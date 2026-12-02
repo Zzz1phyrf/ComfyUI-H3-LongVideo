@@ -69,7 +69,10 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
   }
   async function request(action, body) {
     const response = await fetch(base+(action ? "/"+action : ""),body === undefined ? {} : {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-    const value = await response.json(); if (!response.ok) throw new Error(value.error || "请求失败"); return value;
+    let value;
+    try { value = await response.json(); }
+    catch { throw new Error(`请求失败（HTTP ${response.status}）：服务返回了非 JSON 响应。`); }
+    if (!response.ok) throw new Error(value.error || "请求失败"); return value;
   }
   function fail(error) {
     actionError = error.message || String(error); $("error").textContent = actionError;
@@ -103,18 +106,22 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
   function savedEnds() {return [...(plan.manual_cuts || plan.overlap_cuts?.slice(1,-1) || plan.segments.slice(0,-1).map(r=>r.end_sample/1000)).map(f=>f/24),plan.duration];}
   function cutBlocked() {return pending || plan.controller_active || Boolean(plan.regeneration) || promptDirty;}
   function mark() {dirty=true;apply(plan);}
-  function refreshTimes() {
+  function refreshTimes(updateAudio=true) {
     rows.forEach((row,i)=>{
       const start=i?Number(rows[i-1].end.value):0,end=Number(row.end.value);
       row.time.textContent=`${start.toFixed(3)}—${end.toFixed(3)}s`;row.duration.textContent=`${(end-start).toFixed(3)}s`;
       row.metrics.textContent=`时长 ${(end-start).toFixed(3)} 秒`;
-      const url=base+`/audio-preview?start=${start}&end=${Math.min(end,plan.duration)}`;
-      if(row.clipAudio.getAttribute('src')!==url)row.clipAudio.src=url;
+      if(updateAudio) {
+        const url=base+`/audio-preview?start=${start}&end=${Math.min(end,plan.duration)}`;
+        if(row.clipAudio.getAttribute('src')!==url)row.clipAudio.src=url;
+      }
     });
     const start=selected?Number(rows[selected-1].end.value):0,end=Number(rows[selected]?.end.value || 0);
     $('selected-audio-label').textContent=`当前试听：第 ${selected+1} 段 · ${start.toFixed(3)}—${end.toFixed(3)}s`;
-    const source=rows[selected]?.clipAudio.getAttribute('src');
-    if(source && $('audio').getAttribute('src')!==source)$('audio').src=source;
+    if(updateAudio) {
+      const source=rows[selected]?.clipAudio.getAttribute('src');
+      if(source && $('audio').getAttribute('src')!==source)$('audio').src=source;
+    }
   }
   function selectedWindow(index) {
     selected=index;
@@ -129,7 +136,9 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
   function showPrompts() {
     for(const [index,row] of rows.entries()) {
       const value=promptVersions?.windows[row.source],draft=promptEdits.get(index);
-      row.editor.value=draft?.text ?? value?.next_prompt.text ?? plan.config.fixed_prompt ?? '';
+      if(document.activeElement!==row.editor) {
+        row.editor.value=draft?.text ?? value?.next_prompt.text ?? plan.config.fixed_prompt ?? '';
+      }
       row.promptState.textContent=draft?'有未保存修改':value?.draft?'已保存，下次生成本段时使用':'修改后保存，当前视频仍保留';
       row.version.textContent='查看当前与历史提示词 · '+versionLabel(value?.current);
       row.actual.value=value?.current?.text ?? value?.current?.reason ?? '本段尚无实际生成文本。';
@@ -143,9 +152,10 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     }
   }
   async function loadPrompts() {
-    promptLoading=true;apply(plan);
+    const editing = rows.some(row => document.activeElement === row.editor);
+    if (!editing) { promptLoading=true; apply(plan); }
     try {promptVersions=await request('prompts');promptSignature=promptKey(plan);showPrompts();}
-    catch(error){fail(error);}finally{promptLoading=false;apply(plan);}
+    catch(error){fail(error);}finally{if (promptLoading) { promptLoading=false; apply(plan); }}
   }
   async function savePrompt(index) {
     const draft=promptEdits.get(index);if(!draft || rows[index].savePrompt.disabled)return;
@@ -159,11 +169,15 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     if(changes.length)cutNotice=`已对齐 ${changes.length} 个切点，最大调整 ${Math.max(...changes).toFixed(3)} 秒。请试听后保存。`;
     return [...cuts,plan.duration];
   }
-  function normalizeCutDraft() {
+  function normalizeCutDraft(quiet=false) {
     try {
       const ends=alignedEnds(rows.map(row=>Number(row.end.value)));
       ends.forEach((time,i)=>rows[i].end.value=time.toFixed(6));actionError='';return true;
-    } catch(error){fail(error);return false;}
+    } catch(error){
+      if (quiet) { actionError = error.message || String(error); $("error").textContent = actionError; }
+      else fail(error);
+      return false;
+    }
   }
   function changeLayout(ends,sources) {
     if(cutBlocked()){fail(new Error('请先保存提示词修改，或等待当前操作完成，再调整切点。'));return;}
@@ -188,8 +202,8 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     const low=Math.max(previous+4,next-15),high=Math.min(previous+15,next-4);
     if(low>high)return;
     rows[index].end.value=Math.max(low,Math.min(high,time)).toFixed(6);
-    if(!normalizeCutDraft())return;
-    refreshTimes();mark();
+    if(!normalizeCutDraft(true))return;
+    refreshTimes(false);mark();
   }
   function renderRows(ends,sources=ends.map((_,i)=>i)) {
     const signature=JSON.stringify([ends,sources,plan.preview_intervals,plan.segments.map(row=>row.job)]);
@@ -210,7 +224,7 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
       const endLabel=element('label','结束时间（秒）',top,'h3talk-end-label');
       const input=element('input',undefined,endLabel);input.type='number';input.step='any';input.value=end.toFixed(6);input.setAttribute('aria-label',`第${index+1}段结束时间（秒）`);
       input.oninput=()=>{dirty=true;if(validCutDraft())refreshTimes();apply(plan);};
-      input.onchange=()=>moveCut(index,Number(input.value));
+      input.onchange=()=>{moveCut(index,Number(input.value));refreshTimes(true);};
       element('label','本段原声试听',inner,'h3lv-audio-label');
       const clipAudio=element('audio',undefined,inner);clipAudio.controls=true;clipAudio.preload=card.open?'metadata':'none';
       const promptHeader=element('div',undefined,inner,'h3talk-prompt-heading');element('strong','本段提示词',promptHeader);
@@ -300,8 +314,9 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     const previous=$('recover-index').value;$('recover-index').replaceChildren();
     for(const {index} of unknown){const option=element('option',`第 ${index+1} 段`,$('recover-index'));option.value=String(index+1);}
     if(unknown.some(({index})=>String(index+1)===previous))$('recover-index').value=previous;
-    $('recover-notice').textContent=unknown.length?'绑定后，点击顶部“开始 / 继续生成”查询并获取原任务结果。':'当前没有创建结果未知的RH任务，无需手动绑定。';
+    $('recover-notice').textContent=unknown.length?'绑定后，点击顶部“开始 / 继续生成”查询并获取原任务结果；确认云端未创建时可清除占位。':'当前没有创建结果未知的RH任务，无需手动绑定。';
     $('recover').disabled=active || pending || dirty || promptDirty || !unknown.length;
+    if($('clear-unknown'))$('clear-unknown').disabled=$('recover').disabled;
     $('recover-index').disabled=$('recover').disabled;$('recover-id').disabled=$('recover').disabled;
     $('result').hidden=!plan.final_video;$('reveal-final').disabled=!plan.final_video || pending;$('final-path').textContent=plan.final_video || '';
     if(plan.final_video){$('result').hidden=false;$('result-note').textContent=plan.final_stale?'这是修改前的成片，待新分段生成后重新合并。':'完整成片';const url=base+'/file/final?version='+encodeURIComponent(plan.final_video);if($('video').dataset.version!==url){$('video').src=url;$('video').dataset.version=url;}}
@@ -323,6 +338,8 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     await perform('approve');
   }
   async function refresh() {
+    if(refresh._busy || (!refresh._manual && typeof document!=='undefined' && document.hidden))return;
+    refresh._busy=true;
     const revision=actionRevision;
     try{if(!pending){
       const state=window.frameElement?.__h3talkReferenceState;
@@ -330,7 +347,7 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
       const value=await request('');
       if(pending || revision!==actionRevision)return;
       apply(value);if(promptVersions && promptSignature!==promptKey(plan))await loadPrompts();
-    }}catch(error){fail(error);}
+    }}catch(error){fail(error);}finally{refresh._busy=false;refresh._manual=false;}
   }
   async function syncReferenceForRun(run=false) {
     if(pending || dirty || promptDirty)return;
@@ -357,16 +374,45 @@ if (document.getElementById("timeline") && location.pathname.includes("/h3talk/p
     if(confirm?!await confirm(options):!window.confirm(options.message))return;
     return perform('stop');
   };$('assemble').onclick=()=>perform('assemble');$('restore').onclick=()=>perform('restore');
-  $('reveal-final').onclick=async()=>{try{const value=await request('reveal-final',{});$('final-path').textContent=value.path;}catch(error){fail(error);}};
-  $('recover').onclick=()=>perform('recover',{index:Number($('recover-index').value)-1,task_id:$('recover-id').value});
-  $('refresh').onclick=async()=>{await refresh();await loadPrompts();};
+  let revealing=false;
+  $('reveal-final').onclick=async()=>{
+    if(revealing)return;revealing=true;$('reveal-final').disabled=true;
+    try{const value=await request('reveal-final',{});$('final-path').textContent=value.path;}catch(error){fail(error);}
+    finally{revealing=false;apply(plan);}
+  };
+  $('recover').onclick=async()=>{
+    if(await perform('recover',{index:Number($('recover-index').value)-1,task_id:$('recover-id').value}))$('recover-id').value='';
+  };
+  if($('clear-unknown'))$('clear-unknown').onclick=async()=>{
+    const index=Number($('recover-index').value)-1;
+    const row=plan?.segments?.[index];
+    if(row?.job?.status!=='creating_unknown' || row.job.task_id)return;
+    const confirm=window.parent?.comfyAPI?.app?.app?.h3lvConfirmDialog;
+    const options={title:`清除第 ${index+1} 段未知RH占位？`,
+      message:'仅当你已在 RunningHub 任务列表核实该段确实没有创建出任务时再清除。若云端仍有任务运行，清除后重跑会产生重复扣费。',
+      confirmText:'已核实无任务，清除占位',confirmClass:'stop',tone:'warning'};
+    if(confirm?!await confirm(options):!window.confirm(options.message))return;
+    await perform('recover',{index,confirmed_no_task:true,expected_created:row.job.created ?? null});
+  };
+  $('refresh').onclick=async()=>{
+    if(refresh._busy)return;$('refresh').disabled=true;
+    try{refresh._manual=true;await refresh();if(!promptVersions || promptSignature!==promptKey(plan))await loadPrompts();}
+    finally{$('refresh').disabled=false;}
+  };
   try {
     if(!document.querySelector('.h3talk-page') || !document.querySelector('#reset-cuts')){const fresh=new URL(location.href);fresh.searchParams.set('ui','segments-20261027');location.replace(fresh);throw new Error('正在加载新版口播面板…');}
     syncHost();
     const reference=document.querySelector('.h3talk-reference');reference.ontoggle=()=>{reference.querySelector('.h3lv-default-materials-toggle').textContent=reference.open?'收起':'展开';};
-    if(typeof window.frameElement?.__h3talkAnalyze==='function'){$('reanalyze').hidden=false;$('reanalyze').onclick=()=>window.frameElement.__h3talkAnalyze();}
+    if(typeof window.frameElement?.__h3talkAnalyze==='function'){
+      $('reanalyze').hidden=false;
+      $('reanalyze').onclick=async()=>{
+        if(pending)return;pending=true;$('reanalyze').disabled=true;
+        try{await window.frameElement.__h3talkAnalyze();}catch(error){fail(error);}
+        finally{pending=false;$('reanalyze').disabled=false;apply(plan);}
+      };
+    }
     analysis=await request('waveform');plan=await request('');
-    timeline=createTimeline($('timeline'),()=>({plan:{...plan,max_seconds:anchored()?345/24:independent()?15:plan.max_seconds,controller_active:cutBlocked(),segments:rows.map(()=>({}))},rows,selected,analysis,singleTrack:true,anchorCuts:anchored()}),index=>selectedWindow(index),moveCut,()=>{},async(start,end,signal)=>{
+    timeline=createTimeline($('timeline'),()=>({plan:{...plan,max_seconds:anchored()?345/24:independent()?15:plan.max_seconds,controller_active:cutBlocked(),segments:rows.map(()=>({}))},rows,selected,analysis,singleTrack:true,anchorCuts:anchored()}),index=>selectedWindow(index),moveCut,()=>refreshTimes(true),async(start,end,signal)=>{
       const response=await fetch(base+`/waveform?start=${start}&end=${end}`,{signal});if(!response.ok)throw new Error('局部波形加载失败');return (await response.json()).waveform;
     },splitAt,removeCut);
     apply(plan,true);await loadPrompts();

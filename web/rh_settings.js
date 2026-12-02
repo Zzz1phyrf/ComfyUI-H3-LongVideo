@@ -5,7 +5,9 @@ import {alignProjectNode} from './node_ui.js';
 async function rhSettingsRequest(baseUrl, values) {
   const response=await api.fetchApi('/h3lv/rh/settings'+(values ? '' : '?base_url='+encodeURIComponent(baseUrl)),
     values ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base_url:baseUrl,...values})} : {});
-  const result=await response.json();
+  let result;
+  try { result=await response.json(); }
+  catch { throw new Error(`RH设置读取或保存失败（HTTP ${response.status}）：服务返回了非 JSON 响应。`); }
   if (!response.ok) throw new Error(result.error || 'RH设置读取或保存失败。');
   return result;
 }
