@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import io
 import json
 import threading
 import sys
@@ -150,6 +151,33 @@ class PanelParityTests(unittest.IsolatedAsyncioTestCase):
         request.headers['Origin'] = 'https://elsewhere.example'
         with self.assertRaises(ValueError):
             routes.validate_write_request(request, multipart=True)
+
+    async def test_reference_upload_saves_multipart_image(self):
+        from aiohttp import FormData, web
+        from aiohttp.test_utils import TestClient, TestServer
+        from PIL import Image
+
+        host = types.SimpleNamespace(routes=web.RouteTableDef())
+        server = types.SimpleNamespace(PromptServer=types.SimpleNamespace(instance=host))
+        with patch.dict(sys.modules, server=server):
+            routes.register_routes()
+        app = web.Application()
+        app.add_routes(host.routes)
+        with patch.object(routes, 'data_root', return_value=self.root), patch.object(routes, 'record_error'):
+            async with TestClient(TestServer(app)) as client:
+                # Cover a small default image and a per-segment image spanning multiple 64 KiB chunks.
+                for index, size in enumerate((16, 160)):
+                    with self.subTest(index=index):
+                        image = io.BytesIO()
+                        Image.new('RGB', (size, size)).save(image, format='PNG', compress_level=0)
+                        form = FormData()
+                        form.add_field('index', str(index))
+                        form.add_field('image', image.getvalue(), filename='ref.png', content_type='image/png')
+                        response = await client.post(f"/h3lv/project/{self.plan['id']}/refs", data=form)
+                        result = await response.json()
+                        self.assertEqual(response.status, 200, result)
+                        self.assertEqual(result['index'], index)
+                        self.assertEqual((self.directory/'refs'/result['name']).read_bytes(), image.getvalue())
 
     async def test_assemble_reports_missing_media_tool_and_distinguishes_missing_project_files(self):
         for tool in ('ffprobe', 'ffmpeg'):

@@ -10,7 +10,8 @@ from . import controller
 from . import director_rules
 from .diagnostics import error_text, download_log, download_report, record_error, record_event
 from .workflow_errors import failure_report
-from .core import (LOCK, REFERENCE_MIRROR_ROOT, UNSET, archive_take, audio_file, edit_plan, fingerprint, inside, preview_bounds,
+from .core import (LOCK, MAX_REFERENCE_BYTES, REFERENCE_MIRROR_ROOT, UNSET, archive_take, audio_file,
+                   edit_plan, fingerprint, inside, preview_bounds,
                    output_preview, project_name, project_path, read_project_transcript,
                    preview_segment_brief, reference_directory, remove_reference,
                    request_regeneration, segmentation,
