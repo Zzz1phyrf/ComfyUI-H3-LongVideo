@@ -519,19 +519,28 @@ def normalize_audio_absence(text, available):
                     r'sync(?:s|ed|ing)?|synchroni[sz](?:e[sd]?|ing)|align(?:s|ed|ing)?|'
                     r'sing(?:s|ing)?(?: along)?|according)')
     vocal_motion = r'\b(?:mouth|lips?|lip[- ]sync|articulation|singing)\b'
-    audio_pronoun = r'(?:it\b|its\s+(?:timing|rhythm|beats?|cadence|audio|vocals?|voice|soundtrack)\b)'
+    audio_cue = r'its\s+(?:timing|rhythm|beats?|cadence|audio|vocals?|voice|soundtrack)\b'
+    audio_pronoun = r'(?:it\b|' + audio_cue + r')'
+    chinese_cue = r'(?:它|其)(?:的)?(?:节奏|节拍|韵律|时序|人声|声音|音频)'
+    chinese_motion = r'(?:口型|嘴唇|演唱|人声)'
+    within_clause = r'[^.!?;。！？；\n]*'
     if (re.search(r'\b' + audio_action + r'\s+(?:to\s+|with\s+)?' + back_reference, text, re.I)
-            or re.search(r'\b' + back_reference + r'\s+(?:drives?|guides?|controls?|sets?|determines?)\b', text, re.I)
+            or re.search(r'\b' + back_reference + r'\s+(?:(?:should|must|will|can)\s+)?'
+                         r'(?:drives?|guides?|controls?|sets?|determines?)\b', text, re.I)
+            or re.search(r'\b' + back_reference + r'\s+(?:is|was|will be|serves as) (?:the |a |an )?'
+                         r'(?:lip[- ]sync|vocal|timing|audio|voice|rhythm) (?:reference|guide|source|track)\b', text, re.I)
             or re.search(r'\b' + back_reference + r'\s+(?:is|was|will be) used (?:for |to (?:drive|guide|match) )'
                          r'(?:(?:the|their|her|his) )?' + vocal_motion, text, re.I)
-            or re.search(vocal_motion + r'[^.!?;。！？；\n]*\b' + audio_pronoun, text, re.I)
-            or re.search(r'(?:口型|嘴唇|演唱|人声)[^.!?;。！？；\n]*(?:它|其)(?:的)?'
-                         r'(?:节奏|节拍|韵律|时序|人声|声音|音频)', text)
+            or re.search(vocal_motion + within_clause + r'\b' + audio_pronoun, text, re.I)
+            or re.search(r'\b' + audio_cue + within_clause + vocal_motion, text, re.I)
+            or re.search(chinese_motion + within_clause + chinese_cue, text)
+            or re.search(chinese_cue + within_clause + chinese_motion, text)
+            or re.search(r'(?:它|该音频|此音频)(?:驱动|引导|控制|用于|是|作为)' + within_clause + chinese_motion, text)
             or re.search(r'(?:跟随|使用|参考|根据|同步|匹配)\s*(?:它|其|该音频|此音频)', text)):
         return text
     tag = r'<Audio \d+>'
     asset = tag + r'(?: (?:reference|asset|input|track))?'
-    state = r'(?:defined|provided|supplied|available|attached|included|present)'
+    state = r'(?:defined|provided|supplied|available|attached|included|present|used|referenced)'
     scope = r'(?: (?:for|in) (?:this|the) (?:segment|shot|packet))?'
     visual_type = r'(?:atmosphere|environment(?:-only)?)'
     silent = (r'(?:no performer is present|the (?:on-screen )?performers? '
@@ -541,18 +550,30 @@ def normalize_audio_absence(text, available):
               r'(?:the )?visual_type is ' + visual_type + r'|' + silent + r'))?')
     prefix = (r'(?:(?:the|this) (?:segment|shot) is (?:an? )?' + visual_type +
               r'(?: performance| segment| shot)?, so )?')
-    denial = (prefix + r'(?:no ' + asset + r'(?: exists| is ' + state + r')?|'
-              r'there is no ' + asset + r'|' + asset + r' is not ' + state + r')' +
-              scope + reason + r'(?: and ' + silent + r')*')
-    chinese = (r'(?:(?:本段|此段|当前片段)(?:中)?(?:没有|未)(?:提供|接入|定义|包含)?|未(?:提供|接入|定义|包含))\s*' + tag)
+    non_use = (r"(?:(?:the|this) (?:segment|shot) (?:does not|doesn['’]t)|do not|don['’]t) "
+               r'(?:use|reference) ' + asset)
+    # Only allow a complete camera direction after a comma. Splitting on every
+    # comma would also accept a denial followed by a condition or instruction.
+    camera = (r'(?:,? (?:and|while) the camera (?:\w+ly )?'
+              r'(?:moves|glides|tracks|pushes|pulls|pans|tilts|zooms) '
+              r'(?:forward|backwards?|back|in|out|left|right|up|down))?')
+    denial = (rf'{prefix}(?:no {asset}(?: exists| is {state})?|there is no {asset}|'
+              rf'{asset} is (?:absent|unavailable|not {state})|{non_use})'
+              rf'{scope}{reason}(?: and {silent})*{camera}')
+    chinese = (r'(?:(?:本段|此段|当前片段|本镜头|此镜头)(?:中)?)?'
+               r'(?:(?:没有|未)(?:提供|接入|定义|包含|使用|引用)?|(?:不|无需)(?:使用|引用))\s*' + tag)
     parts = re.split(r'([.!?;。！？；\n])', text)
     for index in range(0, len(parts), 2):
-        clause = parts[index].strip()
-        if not re.fullmatch(r'(?:' + denial + r'|' + chinese + r')', clause, re.I):
+        clause = parts[index].strip().removeprefix('[Shot 1]').lstrip()
+        if re.fullmatch(chinese, clause):
+            replacement = '人声参考'
+        elif re.fullmatch(denial, clause, re.I):
+            replacement = 'vocal reference'
+        else:
             continue
         reference = re.search(r'<Audio (\d+)>', clause)
         if reference[1] not in available:
-            parts[index] = re.sub(asset, 'vocal reference', parts[index], count=1, flags=re.I)
+            parts[index] = re.sub(asset, replacement, parts[index], count=1, flags=re.I)
     return ''.join(parts)
 
 

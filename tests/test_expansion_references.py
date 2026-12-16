@@ -1,6 +1,7 @@
 """Audio availability declarations must not hide a missing-asset instruction."""
 import importlib
 import json
+from itertools import product
 from pathlib import Path
 import tempfile
 import unittest
@@ -34,12 +35,20 @@ class ExpansionAudioReferenceTests(unittest.TestCase):
             'There is no <Audio 1>.',
             'No <Audio 1> is provided.',
             '<Audio 1> is not available.',
+            '<Audio 1> is absent.',
+            '<Audio 1> is not used in this shot.',
+            'This shot does not use <Audio 1>.',
+            'This shot does not use <Audio 1>. It is an intimate close-up of her closed lips.',
+            "The segment doesn't reference [Audio 1].",
+            'Do not use <Audio 1>.',
             'No <Audio 1> is defined because this is an atmosphere segment and the on-screen performer must remain non-vocal.',
             'The segment is an atmosphere performance, so no <Audio 1> exists and the performer never opens her mouth to sing or speak.',
             'No <Audio 1> is defined because the visual_type is environment and no performer is present.',
             'An environment-only, continuous shot with no performer; there is no <Audio 1>.',
             '未提供<Audio 1>。',
             '本段没有接入<Audio 1>。',
+            '本段不使用<Audio 1>。',
+            '本镜头未引用 <Audio 1>。',
         ]
         for visual_type in ('atmosphere', 'environment'):
             for sentence in sentences:
@@ -54,6 +63,37 @@ class ExpansionAudioReferenceTests(unittest.TestCase):
             with self.subTest(heading=heading):
                 result = expansion.validate_result(self.body('There is no <Audio 1>.', heading), self.packet())
                 self.assertNotIn('<Audio', result)
+
+    def test_non_use_keeps_shot_label_and_camera_direction(self):
+        text = TEXT.replace('Move.', 'No <Audio 1> is provided for this shot, and the camera slowly moves forward.')
+        for kind in ('atmosphere', 'environment'):
+            with self.subTest(kind=kind):
+                result = expansion.validate_result(text, self.packet(kind))
+                self.assertIn('[Shot 1] No vocal reference is provided for this shot, and the camera slowly moves forward.', result)
+                self.assertNotIn('<Audio', result)
+
+    def test_non_use_cannot_hide_audio_instructions(self):
+        sentences = (
+            'This shot does not use <Audio 1>, but the singer follows it.',
+            'This shot does not use <Audio 1>. Follow <Audio 1> for lip sync.',
+            'This shot does not use <Audio 1>. Follow <Audio 2> instead.',
+            '<Audio 1> is absent. Use it to guide the lips.',
+            '<Audio 1> is not used. Its rhythm guides the mouth movements.',
+            'This shot does not use <Audio 1>. It is the lip-sync reference.',
+            'This shot does not use <Audio 1>. It is the timing guide for singing.',
+            'This shot does not use <Audio 1>. It should guide the lip sync.',
+            'No <Audio 1> is provided for this shot, and the camera follows its rhythm.',
+            'This shot does not use <Audio 1> unless the performer sings.',
+            'Do not forget to use <Audio 1>.',
+            '本段不使用<Audio 1>，但要跟随它的节奏演唱。',
+            '本镜头未引用<Audio 1>。它的节奏驱动口型。',
+            '本段不使用<Audio 1>。让它驱动口型。',
+            '本段不使用<Audio 1>。它是歌手的口型参考。',
+        )
+        for kind in ('atmosphere', 'environment'):
+            for sentence in sentences:
+                with self.subTest(kind=kind, sentence=sentence), self.assertRaisesRegex(ValueError, '人声参考'):
+                    expansion.validate_result(self.body(sentence), self.packet(kind))
 
     def test_scoped_missing_asset_declarations_keep_the_visual_direction(self):
         examples = (
@@ -158,10 +198,11 @@ class ExpansionAudioReferenceTests(unittest.TestCase):
                     expansion.validate_result(self.body('Follow '+token+'.'), self.packet())
 
     def test_saved_cache_and_invalid_cache_recover_without_an_api_request(self):
-        for source in ('saved', 'json', 'invalid'):
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+        sentences = ('There is no <Audio 1>.', 'This shot does not use <Audio 1>.')
+        for source, sentence in product(('saved', 'json', 'invalid'), sentences):
+            with self.subTest(source=source, sentence=sentence), tempfile.TemporaryDirectory() as tmp:
                 packet = self.packet(cache_dir=tmp)
-                raw = self.body('There is no <Audio 1>.')
+                raw = self.body(sentence)
                 profile = {'base_url': 'https://fixture.invalid/v1'}
                 with patch.object(expansion, 'public_settings', return_value=profile), \
                      patch.object(expansion, 'call', side_effect=AssertionError('No paid API request')) as call:
@@ -178,7 +219,8 @@ class ExpansionAudioReferenceTests(unittest.TestCase):
                     call.assert_not_called()
 
     def test_fresh_api_result_is_checked_and_invalid_use_is_not_cached(self):
-        for sentence, valid in [('There is no <Audio 1>.', True), ('Follow <Audio 1>.', False)]:
+        for sentence, valid in [('There is no <Audio 1>.', True), ('This shot does not use <Audio 1>.', True),
+                                ('Follow <Audio 1>.', False)]:
             with self.subTest(sentence=sentence), tempfile.TemporaryDirectory() as tmp:
                 packet = self.packet(cache_dir=tmp)
                 response = {'choices':[{'message':{'content':self.body(sentence)}}]}
